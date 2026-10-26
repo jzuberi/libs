@@ -23,7 +23,7 @@ from ingestion.core.logs import make_log_entry
 
 from file_ops import FileOps, jsonable
 
-home_dir = '/Users/pense/'
+home_dir = './'
 path_home_dir = Path(home_dir)
 fs = FileOps(path_home_dir)
 
@@ -31,7 +31,6 @@ fs = FileOps(path_home_dir)
 def sanitize_filename(name: str) -> str:
     """Make a safe deterministic filename."""
     return re.sub(r"[^\w\-]+", "_", name).strip("_")
-
 
 
 def download_stream(
@@ -457,6 +456,7 @@ class YouTubeAudioDataSource(DataSourceBase):
     # APPLY (REAL INGESTION)
     # ------------------------------------------------------------
     def apply_update(self):
+
         metadata = self.context.metadata
         dest = self.context.destination_info
 

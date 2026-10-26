@@ -234,3 +234,9 @@ class BaseLLMEngine:
         )
 
         return DynamicSchema(**parsed)
+
+class CustomLLM(BaseLLMEngine):
+
+    def __init__(self, backend, timeout, debug=False):
+        
+        super().__init__(backend, timeout=timeout, debug=debug)

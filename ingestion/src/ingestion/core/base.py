@@ -4,7 +4,7 @@ from .context import ApprovalState, UpdateContext
 from .logs import make_log_entry
 from .types import IngestionTask
 from pathlib import Path
-from file_ops import FileOps, jsonable
+from file_ops import FileOps, jsonable, get_record, get_records
 
 home_dir = './'
 path_home_dir = Path(home_dir)
@@ -14,7 +14,6 @@ import hashlib
 
 def dense16(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
-
 
 class DataSourceBase:
     """
@@ -61,8 +60,12 @@ class DataSourceBase:
         before_logs = len(self._logs)
         tasks = self.fetch(**fetch_kwargs)
 
+        print('tasks')
+        print(tasks)
+
         # Backward compatible: detect if subclass wrote logs inside fetch()
         if len(self._logs) != before_logs:
+
             self._append_log(make_log_entry(
                 self.name,
                 "warning_fetch_side_effect",
@@ -73,11 +76,14 @@ class DataSourceBase:
             tasks = [tasks]
 
         results = []
+        print('1')
         for task in tasks:
             # Soft validation (backward compatible)
             self._validate_task_schema(task)
+            print('2')
 
             result = self._run_task(task)
+            print('3')
             results.append(result)
 
         return results
@@ -93,7 +99,7 @@ class DataSourceBase:
             - metadata
             - destination_info
         """
-        required = ["status", "metadata", "destination_info"]
+        required = ["status", "metadata",]
         for field in required:
             if field not in task:
                 self._append_log(make_log_entry(
@@ -129,7 +135,14 @@ class DataSourceBase:
             self.context.transition(ApprovalState.APPROVED)
             self._append_log(make_log_entry(self.name, "auto_approved", self.context.metadata))
 
-        self.apply_update()
+        try:
+            self.apply_update()
+        except Exception as e:
+            print(e)
+            print('error')
+            print(task)
+            return {"status": "error", "task": task}
+        
         self.finalize()
 
         self._append_log(make_log_entry(self.name, "completed", task))
@@ -223,12 +236,13 @@ class DataSourceBase:
                 print('no valid log.')
 
     def get_logs(self):
+
         return self._logs
 
     # ------------------------------------------------------------
     # REQUIRED: retrieve_logs() with validation
     # ------------------------------------------------------------
-    def retrieve_logs(self) -> List[Dict[str, Any]]:
+    def retrieve_logs(self, filter:dict = None) -> List[Dict[str, Any]]:
         """
         Load logs from self.log_path using fs.read_json() and validate
         that each record contains the required fields:
@@ -239,7 +253,7 @@ class DataSourceBase:
         """
         records = fs.read_json(self.log_path)
 
-        required_fields = ["id", "name", "text", "metadata"]
+        required_fields = ["id",]
 
         for rec in records:
             for field in required_fields:
@@ -248,4 +262,84 @@ class DataSourceBase:
                         f"Log record missing required field '{field}': {rec}"
                     )
 
+        if filter:
+            for k,v in filter.items():
+                records = get_records(records, k, v)
+
         return records
+
+    def retrieve_log(self, filter:dict) -> List[Dict[str, Any]]:
+            
+            """
+            Load logs from self.log_path using fs.read_json() and validate
+            that each record contains the required fields:
+                - id
+                - name
+                - text
+                - metadata
+            """
+            records = self.retrieve_logs()
+    
+            for k,v in filter.items():
+                record = get_record(records, k, v)
+    
+            return record
+
+    def get_log_metadata(self, log_record):
+
+        try:
+            meta_record = log_record.get('metadata',{})
+
+            log_record.update(meta_record)
+            
+        except Exception as e:
+            print('log metadata error')
+            print(e)
+
+        return log_record
+
+    def query_datasource(self, filter:dict) -> List[Dict[str, Any]]:
+
+        records = self.retrieve_logs()
+
+        def match(r, filter_dict):
+
+            for k,v in filter_dict.items():
+
+                k_val = r.get(k, None)
+
+                if not k_val:
+                    k_val = r.get('metadata',{}).get(k,None)
+
+                if k_val != v:
+
+                    return False
+
+            return True
+
+        return [
+            r for r in records if match(
+                self.get_log_metadata(r), 
+                filter
+                )
+            ]
+
+    def edit_log(self, log_id, keys, value):
+
+        log = self.retrieve_log({'id':log_id})
+
+        if not log:
+            raise ValueError("no record found for " + str(log_id))
+
+        curr = log
+
+        for key in keys[:-1]:
+            curr = curr[key]
+        
+        curr[keys[-1]] = value
+
+        fs.upsert_json_records(
+            self.log_path,
+            [log],
+            key="id"
+        )

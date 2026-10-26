@@ -49,7 +49,7 @@ class ChromaBackend(VectorBackend):
         cls,
         project: str,
         collection: str,
-        vector_size: int,
+        vector_size: int = 768,
     ):
         """
         Mirror LanceBackend.from_registry / QdrantBackend.from_registry:
@@ -194,6 +194,7 @@ class ChromaBackend(VectorBackend):
     # ============================================================
     def get_by_ids(self, ids: List[str]):
         self._ensure_open()
+
         if not ids:
             return []
 
@@ -202,19 +203,20 @@ class ChromaBackend(VectorBackend):
             include=["metadatas", "documents"],
         )
 
-        out = []
-        for mid, meta, doc in zip(
-            res.get("ids", []),
-            res.get("metadatas", []),
-            res.get("documents", []),
-        ):
-            out.append({
+        by_id = {
+            mid: {
                 "id": mid,
                 "text": doc,
                 "metadata": meta,
-            })
+            }
+            for mid, meta, doc in zip(
+                res["ids"],
+                res["metadatas"],
+                res["documents"],
+            )
+        }
 
-        return out
+        return [by_id[i] for i in ids if i in by_id]
 
     # ============================================================
     # GET VECTORS

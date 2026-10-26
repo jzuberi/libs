@@ -12,9 +12,16 @@ def make_log_entry(source_name: str, event_type: str, payload: Dict[str, Any]) -
         - event: event type (approval_requested, approved, applied, error, etc.)
         - payload: arbitrary event data
     """
-    return {
+
+    log_entry = {
         "ts": datetime.utcnow().isoformat() + "Z",
         "source": source_name,
         "event": event_type,
-        "payload": payload or {},
     }
+
+    print('log entry')
+    print(log_entry)
+
+    log_entry.update(payload)
+
+    return log_entry

@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any, Iterable, Union
 
 import json
+import hashlib
 
 # Optional dependencies
 try:
@@ -19,6 +20,22 @@ try:
     from pydantic import BaseModel
 except ImportError:
     BaseModel = None
+
+def str_id(str_base: str) -> str:
+    h = hashlib.sha256(str_base.encode("utf-8")).hexdigest()
+    return h[:16]   
+
+
+def get_records(records, key, value):
+    
+    matches = [r for r in records if r.get(key) == value]
+
+    return matches
+
+
+def get_record(records, key, value):
+
+    return next((item for item in records if item.get(key) == value), None)
 
 
 # ------------------------------------------------------------
@@ -191,7 +208,7 @@ def list_dirs(
     directory: Union[str, Path],
     remove_hidden: bool = True,
     name_contains: str | None = None,
-) -> list[Path]:
+    ) -> list[Path]:
     """
     List subdirectories in a directory with optional filtering.
 
@@ -226,3 +243,47 @@ def list_dirs(
         dirs.append(p)
 
     return sorted(dirs)
+
+def filter_records(records, criteria, key=None):
+    """
+    Return the records whose fields match every criterion.
+
+    - records:  iterable of dicts (or anything `key` can turn into one)
+    - criteria: {field: expected} — all must match (AND)
+    - key:      optional fn(record) -> dict to test against;
+                defaults to testing the record itself
+    - a criterion value may be a callable, used as a predicate on the field value
+    """
+    def matches(target):
+        for field, want in criteria.items():
+            got = target.get(field)
+            if callable(want):
+                if not want(got):
+                    return False
+            elif got != want:
+                return False
+        return True
+
+    return [r for r in records if matches(key(r) if key else r)]
+
+
+
+
+def rename_keys(records, mapping):
+    """Rename keys in every record via {"old": "new"}. Keys not in mapping
+    are kept. Returns a new list; inputs are untouched."""
+    return [{mapping.get(k, k): v for k, v in r.items()} for r in records]
+
+
+def add_field(records, key, value):
+    """Add `key` to every record. If value is callable, call it per record
+    (e.g. add_field(rs, "word_count", lambda r: len(r["content"].split()))).
+    Non-mutating."""
+    fn = value if callable(value) else (lambda r: value)
+    return [{**r, key: fn(r)} for r in records]
+
+
+def setdefault_field(records, key, value):
+    """Add `key` only where it's missing; existing values are untouched."""
+    return [{**{key: value}, **r} for r in records]
+

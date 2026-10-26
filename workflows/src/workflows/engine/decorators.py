@@ -151,7 +151,7 @@ def workflow_step(
             child_workflow_name=child_workflow_name,
             kind="workflow",
             input_schema=input_schema,
-            allowed_handlers=allowed_handlers or [],   # ⭐ NEW
+            allowed_handlers=allowed_handlers or [],   
         )
 
         return wrapped

@@ -4,13 +4,14 @@ from pathlib import Path
 import manim_graph
 from upscale_creative import upscale_image, upscale_video
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 import cairosvg, io
 import numpy as np
 
 from moviepy.editor import VideoFileClip, ImageClip, CompositeVideoClip, ImageClip, ColorClip
 import xml.etree.ElementTree as ET
 
+import math
 
 
 
@@ -31,54 +32,103 @@ class SlideAnimator:
     # ------------------------------------------------------------
     def apply_animation_relative(self, clip, anim):
         print("\n[apply_animation_relative] ENTER")
-    
-        # Ensure mask exists
-        mask = clip.mask
-        if mask is None:
-            mask = ImageClip(np.ones((clip.h, clip.w)) * 255).set_duration(self.duration)
+
+        animation_type = anim.get("type")
+
+        # ------------------------------------------------------------
+        # MASK-BASED ANIMATIONS
+        # ------------------------------------------------------------
+        if animation_type == "pulse" or "in" in anim or "out" in anim:
+
+            mask = clip.mask
+
+            if mask is None:
+                mask = (
+                    ImageClip(
+                        np.ones((clip.h, clip.w), dtype=float)
+                    )
+                    .set_duration(self.duration)
+                )
+
+            # --------------------------------------------------------
+            # Fade in
+            # --------------------------------------------------------
+            if "in" in anim:
+                a = anim["in"]
+                mask = mask.fadein(a.get("duration", 0.4))
+
+            # --------------------------------------------------------
+            # Fade out
+            # --------------------------------------------------------
+            if "out" in anim:
+                a = anim["out"]
+                mask = mask.fadeout(a.get("duration", 0.6))
+
+            # --------------------------------------------------------
+            # Pulse
+            # --------------------------------------------------------
+            if animation_type == "pulse":
+
+                freq = anim.get("frequency", 8.0)
+                min_alpha = anim.get("min", 0.7)
+                max_alpha = anim.get("max", 1.0)
+
+                def pulse_alpha(gf, t):
+
+                    tri = abs((t * freq) % 2 - 1)
+
+                    jitter = np.random.uniform(-0.05, 0.05)
+
+                    alpha = (
+                        min_alpha
+                        + (max_alpha - min_alpha) * tri
+                        + jitter
+                    )
+
+                    alpha = max(0.0, min(1.0, alpha))
+
+                    return gf(t) * alpha
+
+                mask = mask.fl(pulse_alpha)
+
             clip = clip.set_mask(mask)
-    
-        # ------------------------------------------------------------
-        # Fade-in / fade-out (your existing logic)
-        # ------------------------------------------------------------
-        if "in" in anim:
-            a = anim["in"]
-            mask = mask.fadein(a.get("duration", 0.4))
-    
-        if "out" in anim:
-            a = anim["out"]
-            mask = mask.fadeout(a.get("duration", 0.6))
-    
-        # ------------------------------------------------------------
-        # ⭐ NEW: Pulse animation
-        # ------------------------------------------------------------
-        if anim.get("type") == "pulse":
-            freq = anim.get("frequency", 8.0)      # much faster
-            min_alpha = anim.get("min", 0.7)       # barely changes
-            max_alpha = anim.get("max", 1.0)
-        
-            def pulse_alpha(gf, t):
-                # triangle wave (sharper, more glitchy)
-                tri = abs((t * freq) % 2 - 1)
-        
-                # small random jitter
-                jitter = np.random.uniform(-0.05, 0.05)
-        
-                # combine
-                alpha = min_alpha + (max_alpha - min_alpha) * tri + jitter
-        
-                # clamp
-                alpha = max(0.0, min(1.0, alpha))
-        
-                # apply to full mask frame
-                frame = gf(t)
-                return frame * alpha
-        
-            mask = mask.fl(pulse_alpha)
 
+        # ------------------------------------------------------------
+        # WOBBLE
+        # ------------------------------------------------------------
+        elif animation_type == "wobble":
 
-    
-        clip = clip.set_mask(mask)
+            amplitude = anim.get("amplitude", 20)
+            frequency = anim.get("frequency", 0.15)
+
+            def wobble_angle(t):
+
+                phase = (t * frequency) % 1.0
+
+                if phase < 0.25:
+                    return amplitude * (phase / 0.25)
+
+                elif phase < 0.50:
+                    return amplitude * (
+                        1 - (phase - 0.25) / 0.25
+                    )
+
+                elif phase < 0.75:
+                    return -amplitude * (
+                        (phase - 0.50) / 0.25
+                    )
+
+                else:
+                    return -amplitude * (
+                        1 - (phase - 0.75) / 0.25
+                    )
+
+            clip = clip.rotate(
+                wobble_angle,
+                resample="bilinear",
+                expand=True
+            )
+
         print("[apply_animation_relative] EXIT")
         return clip
 
@@ -129,31 +179,6 @@ class SlideAnimator:
         print("[SlideAnimator.build] END")
 
         return comp
-
-
-def apply_animation_relative(self, clip, anim):
-    # Fade-in
-    if "in" in anim:
-        a = anim["in"]
-        start_at = a.get("start_at", "start")
-
-        if start_at == "start":
-            clip = clip.set_start(0).fadein(a["duration"])
-        elif isinstance(start_at, (int, float)):
-            clip = clip.set_start(start_at).fadein(a["duration"])
-
-    # Fade-out
-    if "out" in anim:
-        a = anim["out"]
-        start_at = a.get("start_at", "end")
-
-        if start_at == "end":
-            start_time = self.duration - a["duration"]
-            clip = clip.set_start(start_time).fadeout(a["duration"])
-        elif isinstance(start_at, (int, float)):
-            clip = clip.set_start(start_at).fadeout(a["duration"])
-
-    return clip
 
 
 
@@ -274,10 +299,6 @@ def mask_svg_to_circle(input_path, rgb=(0,0,0), output_path=None):
 
     tree.write(output_path)
     return output_path
-
-
-
-
 
 
 def render_graph_slot(*, geom, payload, output_path):
@@ -940,11 +961,74 @@ class SlideRenderer:
     # Main render entry point
     # ------------------------------------------------------------
     def render(self, output_path=None):
-        
-        bg = normalize_color(self.spec.get("background_color", [0, 0, 0]))
 
-        # create canvas (fixed size)
-        img = Image.new("RGB", self.canvas_size, bg)
+        # ------------------------------------------------------------
+        # Start with solid background color
+        # ------------------------------------------------------------
+        bg = normalize_color(
+            self.spec.get("background_color", [0, 0, 0])
+        )
+
+        if len(bg) == 3:
+            bg_rgba = (*bg, 255)
+        elif len(bg) == 4:
+            bg_rgba = bg
+        else:
+            raise ValueError(
+                f"background_color must have 3 or 4 channels, got {bg}"
+            )
+
+        img = Image.new(
+            "RGBA",
+            self.canvas_size,
+            bg_rgba,
+        )
+
+
+        # ------------------------------------------------------------
+        # Optional background image
+        # (supports transparency)
+        # ------------------------------------------------------------
+        bg_image_path = self.spec.get("background_image")
+
+        if bg_image_path:
+
+            bg_img = Image.open(bg_image_path).convert("RGBA")
+
+            bg_img = ImageOps.fit(
+                bg_img,
+                self.canvas_size,
+                method=Image.Resampling.LANCZOS,
+            )
+
+            blend_weight = self.spec.get(
+                "background_image_blend_weight",
+                0.6,
+            )
+
+            if not (0.0 <= blend_weight <= 1.0):
+                raise ValueError(
+                    f"background_image_blend_weight must be between 0 and 1, "
+                    f"got {blend_weight}"
+                )
+
+            if blend_weight < 1.0:
+
+                r, g, b, a = bg_img.split()
+
+                a = a.point(
+                    lambda p: int(p * blend_weight)
+                )
+
+                bg_img.putalpha(a)
+
+            img = Image.alpha_composite(
+                img,
+                bg_img,
+            )
+
+        # Continue rendering in RGB as before
+        img = img.convert("RGB")
         draw = ImageDraw.Draw(img)
 
         # global scaling pass
@@ -1380,7 +1464,7 @@ class ScrollSlide:
 
         if header_spec is not None:
 
-            forced_height = header_spec.get("height", None)
+            forced_height = header_spec.get("height", 400)
             y_offset = 0
             font_size = header_spec.get("size", 40)
 

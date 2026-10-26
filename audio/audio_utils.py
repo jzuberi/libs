@@ -57,7 +57,314 @@ from demucs.apply import apply_model
 from demucs.htdemucs import HTDemucs
 from safetensors.torch import load_file as safetensor_load
 
+from pathlib import Path
+import json
+import pandas as pd
+import unicodedata
+import re
 
+
+
+import subprocess, os, gc, time
+from pydub.utils import mediainfo
+
+
+def get_or_run_transcription(
+        audio_path, 
+        fpath_transcribed, 
+        fs, 
+        overwrite=False
+    ):
+
+    """
+    Deterministic transcription wrapper:
+    - Coerces paths to Path objects.
+    - If JSON exists, return it.
+    - Otherwise run Whisper on chunks and write JSON.
+    """
+
+    # Coerce to Path if needed
+    audio_path = Path(audio_path)
+    fpath_transcribed = Path(fpath_transcribed)
+
+    if(overwrite is False):
+        
+        # If transcription already exists, skip Whisper
+        if fpath_transcribed.exists():
+            return fpath_transcribed
+
+    # Ensure directory exists
+    fpath_transcribed.parent.mkdir(parents=True, exist_ok=True)
+
+    # Run Whisper on chunks
+    merged_segments = run_whisper_on_chunks(audio_path)
+
+    # Write JSON
+    fs.write_json(fpath_transcribed, merged_segments)
+
+    return fpath_transcribed
+
+def fuzzy_hook_match(hook_text: str, full_text: str, min_ratio: float = 0.8) -> bool:
+    
+
+    # -----------------------------
+    # Subfunction: normalization
+    # -----------------------------
+    def norm(s: str) -> str:
+        s = s.lower()
+        s = unicodedata.normalize("NFKD", s)
+        s = s.encode("ascii", "ignore").decode("ascii")
+        return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+    # -----------------------------
+    # Subfunction: token overlap
+    # -----------------------------
+    def token_overlap(h: str, f: str) -> bool:
+        h_tokens = set(norm(h).split())
+        f_tokens = set(norm(f).split())
+        if not h_tokens:
+            return False
+        return len(h_tokens & f_tokens) / len(h_tokens) >= min_ratio
+
+    # -----------------------------
+    # Fast path: normalized substring
+    # -----------------------------
+    h_norm = norm(hook_text)
+    f_norm = norm(full_text)
+
+    if h_norm in f_norm:
+        return True
+
+    # -----------------------------
+    # Cheap fallback: token overlap
+    # -----------------------------
+    return token_overlap(hook_text, full_text)
+
+def get_full_clip_info(
+    fpath_audio_cache,
+    full_dialogue_id,
+    hook_id,
+    verbose=False,
+):
+    dft = build_clip_dataframe(fpath_audio_cache)
+
+    matches = dft[
+        (dft.full_clip_id == full_dialogue_id)
+        & (dft.hook_clip_id == hook_id)
+    ]
+
+    if verbose:
+        print("matching rows:", len(matches))
+
+    if matches.empty:
+        raise ValueError(
+            f"No clip found for "
+            f"full_dialogue_id={full_dialogue_id!r}, "
+            f"hook_id={hook_id!r}"
+        )
+
+    if len(matches) > 1:
+        if verbose:
+            print(
+                f"Warning: found {len(matches)} matches; "
+                "using first match."
+            )
+
+    clip = matches.iloc[0].to_dict()
+
+    return {
+        "fpath_audio_full": clip.get("full_audio_path"),
+        "full_dialogue_block": clip.get("full_quote_block"),
+        "fpath_audio_hook": clip.get("hook_audio_path"),
+        "hook_str": clip.get("hook_raw_text"),
+    }
+
+def build_clip_dataframe(
+    root_dir,
+    dialogue_info_fn=None,
+    match_fn=fuzzy_hook_match,
+    filters=None,
+):
+    """
+    Parameters
+    ----------
+    root_dir : str | Path
+
+    dialogue_info_fn : callable
+        dialogue_info_fn(dialogue_dir) -> dict
+
+    clip_info_fn : callable
+        clip_info_fn(metadata, meta_file) -> dict
+
+        Must return at least:
+        {
+            "type": "full" | "hook"
+        }
+
+    match_fn : callable
+        match_fn(hook_record, full_record) -> bool
+
+    filters : dict, optional
+        Column/value filters applied to dataframe.
+    """
+
+    root_dir = Path(root_dir)
+    rows = []
+
+    for data_source_dir in root_dir.iterdir():
+
+        if not data_source_dir.is_dir():
+            continue
+
+        data_source = data_source_dir.name
+
+        for dialogue_dir in data_source_dir.iterdir():
+
+            if not dialogue_dir.is_dir():
+                continue
+
+            dialogue_id = dialogue_dir.name
+
+            # ---------------------------------------------------------
+            # Dialogue metadata
+            # ---------------------------------------------------------
+
+            dialogue_info = {}
+
+            if dialogue_info_fn is not None:
+                try:
+                    dialogue_info = dialogue_info_fn(dialogue_id) or {}
+
+                    if not isinstance(dialogue_info, dict):
+                        raise TypeError(
+                            f"dialogue_info_fn returned "
+                            f"{type(dialogue_info)} "
+                            f"for {dialogue_id}; expected dict."
+                        )
+
+                except Exception as e:
+                    print(
+                        f"dialogue_info_fn failed for "
+                        f"{dialogue_id}: {e}"
+                    )
+
+            full_clips = []
+            hook_clips = []
+
+            # ---------------------------------------------------------
+            # Clip metadata
+            # ---------------------------------------------------------
+
+            for meta_file in dialogue_dir.glob("*.json"):
+
+                if meta_file.name.endswith("_transcript.json"):
+                    continue
+
+                try:
+                    metadata = json.loads(meta_file.read_text())
+                except Exception:
+                    continue
+
+                try:
+                    record = metadata.copy()
+
+                    if not isinstance(record, dict):
+                        raise TypeError(
+                            f"clip_info_fn returned "
+                            f"{type(record)} for {meta_file}"
+                        )
+
+                    clip_type = record.get("type")
+
+                    if clip_type not in {"full", "hook"}:
+                        raise ValueError(
+                            f"Invalid clip type: {clip_type}"
+                        )
+
+                except Exception as e:
+                    print(
+                        f"clip_info_fn failed for "
+                        f"{meta_file}: {e}"
+                    )
+                    continue
+
+                # avoid duplicate columns later
+                record = record.copy()
+                record.pop("type", None)
+
+                if clip_type == "full":
+                    full_clips.append(record)
+
+                elif clip_type == "hook":
+                    hook_clips.append(record)
+
+            # ---------------------------------------------------------
+            # Pairing
+            # ---------------------------------------------------------
+
+            for full in full_clips:
+
+                matches = [
+                    hook
+                    for hook in hook_clips
+                    if match_fn(hook['thread_id'], full['thread_id'])
+                ]
+
+                base_row = {
+                    "data_source": data_source,
+                    "transcript_id": dialogue_id,
+                    **dialogue_info,
+                }
+
+                if not matches:
+
+                    rows.append({
+                        **base_row,
+                        **{
+                            f"full_{k}": v
+                            for k, v in full.items()
+                        },
+                    })
+
+                    continue
+
+                for hook in matches:
+
+                    rows.append({
+                        **base_row,
+                        **{
+                            f"full_{k}": v
+                            for k, v in full.items()
+                        },
+                        **{
+                            f"hook_{k}": v
+                            for k, v in hook.items()
+                        },
+                    })
+
+    dft = pd.DataFrame(rows)
+
+    # ---------------------------------------------------------
+    # Filtering
+    # ---------------------------------------------------------
+
+    if filters and not dft.empty:
+
+        unknown = [
+            col
+            for col in filters
+            if col not in dft.columns
+        ]
+
+        if unknown:
+            raise KeyError(
+                f"Unknown filter columns: {unknown}"
+            )
+
+        for col, val in filters.items():
+            dft = dft[dft[col] == val]
+
+    return dft
 
 # ============================================================
 # SPEECH ENHANCER
@@ -721,15 +1028,12 @@ def iterative_alignment(
 
 
 
-import subprocess, os, gc, time
-from pydub.utils import mediainfo
-
 def run_whisper_on_chunks(
     fpath,
     model_path='/Users/pense/.lmstudio/models/mlx-community/whisper-large-v3-turbo',
     chunk_duration=60000,
     overlap=2000,
-    sleep_duration=30,
+    sleep_duration=15,
     word_timestamps=False,
     verbose=False
 ):
@@ -1242,103 +1546,6 @@ def extract_quote_clip(audio_path, quote_info, transcript_json, verbose=False):
 
     return final_clip, final_info
 
-
-"""
-def gen_audio_clips(
-        audio_path, 
-        fpath_transcribed, 
-        clip_title, 
-        quote_block, 
-        quote_hook, 
-        fs
-    ):
-
-    name = slugify(clip_title)
-    audio_path = audio_path
-    fpath_transcribed = fpath_transcribed
-
-    quote_block = quote_block
-
-    quote_str = ' '.join(
-        [
-            c['content'] for c in quote_block
-        ]
-    )
-
-    full_clip_info = {
-        'name':name,
-        'text':quote_str,
-    }
-
-    transcript_json = fs.read_json(fpath_transcribed)
-    
-    final_clip, final_clip_info = extract_quote_clip(
-        audio_path, 
-        full_clip_info, 
-        transcript_json, 
-        verbose=True
-    )
-    
-    fpath_final_clip = add_suffix(
-        audio_path, 
-        name
-    )
-    
-    export_clip(
-        final_clip, 
-        fpath_final_clip
-    )
-    
-    fpath_transcribed_clip = add_suffix(fpath_transcribed, name)
-    
-    fpath_transcribed_clip = get_or_run_transcription(
-        fpath_final_clip, 
-        fpath_transcribed_clip, 
-        fs, 
-        overwrite=True
-    )
-    
-    transcript_clip_json = fs.read_json(fpath_transcribed_clip)
-    
-    final_clip_hook, final_clip_info = extract_quote_clip(
-        fpath_final_clip, 
-        {
-            'name':name,
-            'text':quote_hook
-        }, 
-        transcript_clip_json, 
-        verbose=True
-    )
-    
-    fpath_final_clip_hook = add_suffix(
-        audio_path, 
-        name+'_hook',
-    )
-    
-    export_clip(
-        final_clip_hook, 
-        fpath_final_clip_hook
-    )
-
-    return(fpath_final_clip, fpath_final_clip_hook)
-
-def slugify(title: str) -> str:
-    # lowercase
-    s = title.lower()
-
-    # remove punctuation
-    s = re.sub(r'[^a-z0-9\s-]', '', s)
-
-    # replace whitespace with hyphens
-    s = re.sub(r'\s+', '-', s)
-
-    # collapse multiple hyphens
-    s = re.sub(r'-+', '-', s)
-
-    # trim hyphens
-    return s.strip('-')
-"""
-
 def gen_audio_clips(
     audio_path,
     transcript_path,
@@ -1524,17 +1731,16 @@ def get_clip_paths(
 
     return clip_id, audio_path, meta_path
 
-
-
 def get_or_create_clip(
     root_dir,
     data_source: str,
-    dialogue_id: str | int,
+    transcript_id: str | int,
     quote_block: list,
     quote_hook: str | None,
     audio_path,
     transcript_path,
     fs,
+    clip_meta: dict = None,
     verbose=False
 ):
     """
@@ -1566,7 +1772,7 @@ def get_or_create_clip(
     full_clip_id, full_clip_out, full_meta_path = get_clip_paths(
         root_dir=root_dir,
         data_source=data_source,
-        dialogue_id=dialogue_id,
+        dialogue_id=transcript_id,
         raw_text=full_text,
         max_id_length=32
     )
@@ -1578,7 +1784,7 @@ def get_or_create_clip(
         hook_clip_id, hook_clip_out, hook_meta_path = get_clip_paths(
             root_dir=root_dir,
             data_source=data_source,
-            dialogue_id=dialogue_id,
+            dialogue_id=transcript_id,
             raw_text=quote_hook,
             max_id_length=32
         )
@@ -1629,13 +1835,17 @@ def get_or_create_clip(
             "clip_id": hook_clip_id,
             "type": "hook",
             "data_source": data_source,
-            "dialogue_id": dialogue_id,
+            "transcript_id": transcript_id,
             "raw_text": quote_hook,
             "quote_block": quote_block,
             "audio_path": str(hook_clip_out),
             "transcript_path": str(result["full_transcript_path"]),
             "active":True,
         }
+
+        if clip_meta:
+            hook_metadata.update(clip_meta)
+
         fs.write_json(hook_meta_path, hook_metadata)
 
         return {
@@ -1676,8 +1886,7 @@ def get_or_create_clip(
         c_transcript_text
     )
 
-    is_close = (text_distance_score>0.8)
-
+    is_close = (text_distance_score>0.6)
 
 
     # Write FULL metadata
@@ -1685,13 +1894,17 @@ def get_or_create_clip(
         "clip_id": full_clip_id,
         "type": "full",
         "data_source": data_source,
-        "dialogue_id": dialogue_id,
+        "transcript_id": transcript_id,
         "raw_text": full_text,
         "quote_block": quote_block,
         "audio_path": str(full_clip_out),
         "transcript_path": fpath_full_transcript,
         "active":is_close,
     }
+
+
+    if clip_meta:
+        full_metadata.update(clip_meta)
 
 
     fs.write_json(full_meta_path, full_metadata)
@@ -1702,13 +1915,18 @@ def get_or_create_clip(
             "clip_id": hook_clip_id,
             "type": "hook",
             "data_source": data_source,
-            "dialogue_id": dialogue_id,
+            "transcript_id": transcript_id,
             "raw_text": quote_hook,
             "quote_block": quote_block,
             "audio_path": str(hook_clip_out),
             "transcript_path": str(result["full_transcript_path"]),
             "active":is_close,
         }
+
+        if clip_meta:
+            hook_metadata.update(clip_meta)
+
+
         fs.write_json(hook_meta_path, hook_metadata)
 
     return {

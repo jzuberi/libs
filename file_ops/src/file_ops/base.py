@@ -19,7 +19,12 @@ from .utils import (
     read_yaml,
     write_yaml,
     atomic_write,
+    str_id,
+    get_record,
+    get_records,
 )
+
+from . import utils
 
 class FileOps:
     """
@@ -28,6 +33,7 @@ class FileOps:
 
     def __init__(self, root: Optional[Path | str] = None) -> None:
         self.root = ensure_path(root) if root else None
+        self.utils = utils
 
 
     def is_real_file(self, path_str: str) -> bool:
