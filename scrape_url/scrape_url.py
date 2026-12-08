@@ -4,7 +4,13 @@ from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
 
 import time
+import threading
 
+PROFILE_ROOT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "playwright_profiles"
+)
+
+_name_lock = threading.Lock()
 # ============================================================
 #  PLAYWRIGHT WORKER THREAD
 # ============================================================
@@ -24,8 +30,29 @@ def robust_fetch(url, retries=3, delay=5.5, verbose=False):
     # Final failure
     return None
 
+def _next_profile_name():
+    """First unused profile_NNN name, derived from what's already in the root."""
+    names = os.listdir(PROFILE_ROOT) if os.path.isdir(PROFILE_ROOT) else []
+    nums = [
+        int(name.rsplit("_", 1)[1])
+        for name in names
+        if name.startswith("profile_") and name.rsplit("_", 1)[1].isdigit()
+    ]
+    return f"profile_{max(nums, default=0) + 1:03d}"
+
 class PlaywrightWorker:
-    def __init__(self):
+    def __init__(self, profile_name=None):
+
+        if profile_name is None:
+            with _name_lock:
+                profile_name = _next_profile_name()
+                # Reserve the name immediately, so a second worker created
+                # in the same instant can't read the same max and pick it too.
+                os.makedirs(os.path.join(PROFILE_ROOT, profile_name), exist_ok=True)
+
+        self.user_data_dir = os.path.join(PROFILE_ROOT, profile_name)
+
+        
         self.loop = asyncio.new_event_loop()
         self.task_queue = Queue()
         self.result_queue = Queue()
@@ -40,19 +67,10 @@ class PlaywrightWorker:
         # Launch Playwright + persistent browser once
         self.pw = await async_playwright().start()
 
-        user_data_dir = "playwright_profile"
-        os.makedirs(user_data_dir, exist_ok=True)
-
-        """
-        self.context = await self.pw.chromium.launch_persistent_context(
-            user_data_dir=user_data_dir,
-            headless="new",
-            viewport={"width": 1280, "height": 800},
-        )
-        """
+        os.makedirs(self.user_data_dir, exist_ok=True)
 
         self.context = await self.pw.chromium.launch_persistent_context(
-            user_data_dir=user_data_dir,
+            user_data_dir=self.user_data_dir,
             headless=False,
             args=[
                 "--disable-gpu",             # reduce kernel_task load

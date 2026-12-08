@@ -14,7 +14,6 @@ import requests
 from requests.adapters import HTTPAdapter, Retry
 
 import hashlib
-import json
 
 from ..core.base import DataSourceBase
 from ..core.types import IngestionTask
@@ -111,22 +110,55 @@ def download_mp3(url: str, out_dir: str, title: str) -> Path:
         # Use yt-dlp for YouTube sources
         temp_path = out_dir / f"{safe_title}.%(ext)s"
 
-        subprocess.run([
-            "yt-dlp",
-            "--cookies-from-browser", "chrome",
-            "--user-agent", (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "--js-runtimes", "node",
-            "--remote-components", "ejs:github",
-            "--force-ipv4",
-            "-f", "bestaudio/best",
-            "-o", str(temp_path),
-            url
-        ], check=True)
-
+        # Two attempts, in order. The difference between the manual
+        # test that worked and the pipeline that didn't is the
+        # cookies: the manual `yt-dlp -f "251-20"` run passed no
+        # cookies and YouTube served the visionos client, whose
+        # formats need no JS challenge; the pipeline run passed
+        # --cookies-from-browser chrome (3707 cookies) and YouTube
+        # served the web_embedded / tv clients, whose formats are
+        # SABR-only and need the n challenge — which the solver
+        # cannot solve on the current player JS (2026-11-24:
+        # "a.addOnDisposeCallback is not a function"). So attempt 1
+        # is bare yt-dlp, exactly like the manual test: no cookies,
+        # no user-agent override, no JS solver. Attempt 2 is the
+        # old full set (cookies + JS solver) for videos that do
+        # need a logged-in session or a challenge solved. If both
+        # fail, the last error raises, loud, so apply_update
+        # records it instead of silently producing nothing.
+        attempts = [
+            [
+                "yt-dlp",
+                "-f", "bestaudio/best",
+                "-o", str(temp_path),
+                url,
+            ],
+            [
+                "yt-dlp",
+                "--cookies-from-browser", "chrome",
+                "--user-agent", (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "--js-runtimes", "node",
+                "--remote-components", "ejs:github",
+                "--force-ipv4",
+                "-f", "bestaudio/best",
+                "-o", str(temp_path),
+                url,
+            ],
+        ]
+        last_error = None
+        for args in attempts:
+            try:
+                subprocess.run(args, check=True)
+                last_error = None
+                break
+            except subprocess.CalledProcessError as e:
+                last_error = e
+        if last_error is not None:
+            raise last_error
 
         downloaded = next(out_dir.glob(f"{safe_title}.*"))
 
@@ -354,39 +386,12 @@ class DataSourceYoutubeAudio(DataSourceBase):
 
         return url_response
 
-    def ingest_log(self):
-        """
-        Ensure every log entry has a deterministic, URL-based 'id'.
-        """
-        if not self._logs:
-            return
-
-        normalized = []
-        for entry in self._logs:
-            if "id" not in entry:
-                # Extract the URL from the log entry
-                url = None
-                try:
-                    url = entry["metadata"]["original_url"]
-                except Exception:
-                    # fallback: hash the whole entry
-                    raw = json.dumps(entry, sort_keys=True)
-                    entry_id = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-                    entry = {**entry, "id": entry_id}
-                    normalized.append(entry)
-                    continue
-
-                # Deterministic hash of the URL
-                entry_id = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-                entry = {**entry, "id": entry_id}
-
-            normalized.append(entry)
-
-        fs.upsert_json_records(
-            self.log_path,
-            normalized,
-            key="id",
-        )
+    # No ingest_log override (deliberate — do not re-add one):
+    # the v2 base persists _item_records, built from task
+    # metadata with id = str_id(url). The old override iterated
+    # self._logs — the event entries in v2 — so a completed
+    # download never wrote an item record and transcribe()'s
+    # original_url query found nothing (2026-11-29, LC75900).
 
     def transcribe(self, url):
 
@@ -477,6 +482,14 @@ class DataSourceYoutubeAudio(DataSourceBase):
         event_dir = str(self.base_dir / video_id)
 
         return {
+            # v2 base requires "id" on every task (loud validation in
+            # run(), before any task runs). It must be str_id(url),
+            # not video_id: the log record for this video is looked
+            # up by that hash everywhere downstream (get_url_info
+            # and get_audio_info both retrieve_log({"id":
+            # str_id(url)}), and the base ingest_log persists the
+            # item record under it.
+            "id": str_id(url),
             "status": "pending",
             "metadata": {
                 "video_id": video_id,
@@ -499,6 +512,10 @@ class DataSourceYoutubeAudio(DataSourceBase):
         event_dir = str(self.base_dir / video_id)
 
         return {
+            # Same id rule as _make_task_from_url: v2 base requires
+            # "id", and it must be str_id(original_url) so the log
+            # record is found by get_url_info / get_audio_info.
+            "id": str_id(record["original_url"]),
             "status": "pending",
             "metadata": {
                 "video_id": video_id,

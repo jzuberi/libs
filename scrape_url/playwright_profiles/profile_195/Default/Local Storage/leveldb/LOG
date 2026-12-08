@@ -1,0 +1,158 @@
+2026/11/20-23:38:26.170 498686 Creating DB /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_195/Default/Local Storage/leveldb since it was missing.
+2026/11/20-23:38:26.174 498686 Reusing MANIFEST /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_195/Default/Local Storage/leveldb/MANIFEST-000001
+2026/11/20-23:49:54.315 498689 Level-0 table #5: started
+2026/11/20-23:49:54.324 498689 Level-0 table #5: 23429 bytes OK
+2026/11/20-23:49:54.328 498689 Delete type=0 #3
+2026/11/21-00:00:54.317 498689 Level-0 table #7: started
+2026/11/21-00:00:54.322 498689 Level-0 table #7: 23326 bytes OK
+2026/11/21-00:00:54.327 498689 Delete type=0 #4
+2026/11/21-00:11:54.321 498d1f Level-0 table #9: started
+2026/11/21-00:11:54.325 498d1f Level-0 table #9: 23322 bytes OK
+2026/11/21-00:11:54.331 498d1f Delete type=0 #6
+2026/11/21-00:22:54.331 498689 Level-0 table #11: started
+2026/11/21-00:22:54.333 498689 Level-0 table #11: 23319 bytes OK
+2026/11/21-00:22:54.337 498689 Delete type=0 #8
+2026/11/21-00:33:54.326 498689 Level-0 table #13: started
+2026/11/21-00:33:54.333 498689 Level-0 table #13: 23321 bytes OK
+2026/11/21-00:33:54.338 498689 Delete type=0 #10
+2026/11/21-00:44:54.355 498686 Level-0 table #15: started
+2026/11/21-00:44:54.364 498686 Level-0 table #15: 23327 bytes OK
+2026/11/21-00:44:54.369 498686 Delete type=0 #12
+2026/11/21-00:44:54.371 498686 Compacting 4@0 + 1@1 files
+2026/11/21-00:44:54.376 498686 Generated table #16@0: 4 keys, 2293 bytes
+2026/11/21-00:44:54.376 498686 Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-00:44:54.377 498686 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-00:44:54.378 498686 Delete type=2 #15
+2026/11/21-00:44:54.378 498686 Delete type=2 #7
+2026/11/21-00:44:54.378 498686 Delete type=2 #13
+2026/11/21-00:44:54.378 498686 Delete type=2 #11
+2026/11/21-00:44:54.378 498686 Delete type=2 #9
+2026/11/21-00:55:54.362 498689 Level-0 table #18: started
+2026/11/21-00:55:54.369 498689 Level-0 table #18: 23318 bytes OK
+2026/11/21-00:55:54.377 498689 Delete type=0 #14
+2026/11/21-01:06:54.371 498d1f Level-0 table #20: started
+2026/11/21-01:06:54.382 498d1f Level-0 table #20: 23316 bytes OK
+2026/11/21-01:06:54.388 498d1f Delete type=0 #17
+2026/11/21-01:18:54.365 498d1f Level-0 table #22: started
+2026/11/21-01:18:54.371 498d1f Level-0 table #22: 23342 bytes OK
+2026/11/21-01:18:54.376 498d1f Delete type=0 #19
+2026/11/21-01:29:54.368 498d1f Level-0 table #24: started
+2026/11/21-01:29:54.377 498d1f Level-0 table #24: 23316 bytes OK
+2026/11/21-01:29:54.381 498d1f Delete type=0 #21
+2026/11/21-01:29:54.382 498d1f Compacting 4@0 + 1@1 files
+2026/11/21-01:29:54.384 498d1f Generated table #25@0: 4 keys, 2293 bytes
+2026/11/21-01:29:54.384 498d1f Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-01:29:54.386 498d1f compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-01:29:54.387 498d1f Delete type=2 #16
+2026/11/21-01:29:54.387 498d1f Delete type=2 #20
+2026/11/21-01:29:54.387 498d1f Delete type=2 #22
+2026/11/21-01:29:54.387 498d1f Delete type=2 #18
+2026/11/21-01:29:54.387 498d1f Delete type=2 #24
+2026/11/21-01:40:54.375 498d1f Level-0 table #27: started
+2026/11/21-01:40:54.382 498d1f Level-0 table #27: 23310 bytes OK
+2026/11/21-01:40:54.386 498d1f Delete type=0 #23
+2026/11/21-01:51:54.383 49cfa9 Level-0 table #29: started
+2026/11/21-01:51:54.389 49cfa9 Level-0 table #29: 23325 bytes OK
+2026/11/21-01:51:54.394 49cfa9 Delete type=0 #26
+2026/11/21-02:02:54.391 498686 Level-0 table #31: started
+2026/11/21-02:02:54.398 498686 Level-0 table #31: 23312 bytes OK
+2026/11/21-02:02:54.406 498686 Delete type=0 #28
+2026/11/21-02:13:54.392 498d1f Level-0 table #33: started
+2026/11/21-02:13:54.406 498d1f Level-0 table #33: 23314 bytes OK
+2026/11/21-02:13:54.414 498d1f Delete type=0 #30
+2026/11/21-02:13:54.419 498d1f Compacting 4@0 + 1@1 files
+2026/11/21-02:13:54.421 498d1f Generated table #34@0: 4 keys, 2293 bytes
+2026/11/21-02:13:54.422 498d1f Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-02:13:54.424 498d1f compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-02:13:54.425 498d1f Delete type=2 #29
+2026/11/21-02:13:54.425 498d1f Delete type=2 #33
+2026/11/21-02:13:54.425 498d1f Delete type=2 #27
+2026/11/21-02:13:54.425 498d1f Delete type=2 #31
+2026/11/21-02:13:54.425 498d1f Delete type=2 #25
+2026/11/21-02:24:54.360 498d1f Level-0 table #36: started
+2026/11/21-02:24:54.366 498d1f Level-0 table #36: 23315 bytes OK
+2026/11/21-02:24:54.370 498d1f Delete type=0 #32
+2026/11/21-02:35:54.364 498689 Level-0 table #38: started
+2026/11/21-02:35:54.375 498689 Level-0 table #38: 23314 bytes OK
+2026/11/21-02:35:54.380 498689 Delete type=0 #35
+2026/11/21-02:46:54.360 498d1f Level-0 table #40: started
+2026/11/21-02:46:54.377 498d1f Level-0 table #40: 23323 bytes OK
+2026/11/21-02:46:54.393 498d1f Delete type=0 #37
+2026/11/21-02:57:54.382 498d1f Level-0 table #42: started
+2026/11/21-02:57:54.388 498d1f Level-0 table #42: 23325 bytes OK
+2026/11/21-02:57:54.407 498d1f Delete type=0 #39
+2026/11/21-02:57:54.407 498d1f Compacting 4@0 + 1@1 files
+2026/11/21-02:57:54.411 498d1f Generated table #43@0: 4 keys, 2293 bytes
+2026/11/21-02:57:54.412 498d1f Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-02:57:54.418 498d1f compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-02:57:54.420 498d1f Delete type=2 #38
+2026/11/21-02:57:54.420 498d1f Delete type=2 #34
+2026/11/21-02:57:54.420 498d1f Delete type=2 #36
+2026/11/21-02:57:54.420 498d1f Delete type=2 #42
+2026/11/21-02:57:54.420 498d1f Delete type=2 #40
+2026/11/21-03:08:54.386 498d1f Level-0 table #45: started
+2026/11/21-03:08:54.393 498d1f Level-0 table #45: 23321 bytes OK
+2026/11/21-03:08:54.402 498d1f Delete type=0 #41
+2026/11/21-03:19:54.392 498686 Level-0 table #47: started
+2026/11/21-03:19:54.402 498686 Level-0 table #47: 23319 bytes OK
+2026/11/21-03:19:54.407 498686 Delete type=0 #44
+2026/11/21-03:30:54.397 498d1f Level-0 table #49: started
+2026/11/21-03:30:54.406 498d1f Level-0 table #49: 23326 bytes OK
+2026/11/21-03:30:54.416 498d1f Delete type=0 #46
+2026/11/21-03:41:54.399 498d1f Level-0 table #51: started
+2026/11/21-03:41:54.407 498d1f Level-0 table #51: 23314 bytes OK
+2026/11/21-03:41:54.412 498d1f Delete type=0 #48
+2026/11/21-03:41:54.413 498d1f Compacting 4@0 + 1@1 files
+2026/11/21-03:41:54.415 498d1f Generated table #52@0: 4 keys, 2293 bytes
+2026/11/21-03:41:54.415 498d1f Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-03:41:54.418 498d1f compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-03:41:54.419 498d1f Delete type=2 #49
+2026/11/21-03:41:54.419 498d1f Delete type=2 #43
+2026/11/21-03:41:54.419 498d1f Delete type=2 #45
+2026/11/21-03:41:54.419 498d1f Delete type=2 #51
+2026/11/21-03:41:54.419 498d1f Delete type=2 #47
+2026/11/21-03:52:54.405 498d1f Level-0 table #54: started
+2026/11/21-03:52:54.413 498d1f Level-0 table #54: 23311 bytes OK
+2026/11/21-03:52:54.418 498d1f Delete type=0 #50
+2026/11/21-04:03:54.409 498d1f Level-0 table #56: started
+2026/11/21-04:03:54.416 498d1f Level-0 table #56: 23324 bytes OK
+2026/11/21-04:03:54.423 498d1f Delete type=0 #53
+2026/11/21-04:14:54.414 498d1f Level-0 table #58: started
+2026/11/21-04:14:54.422 498d1f Level-0 table #58: 23318 bytes OK
+2026/11/21-04:14:54.431 498d1f Delete type=0 #55
+2026/11/21-04:25:54.418 498d1f Level-0 table #60: started
+2026/11/21-04:25:54.424 498d1f Level-0 table #60: 23318 bytes OK
+2026/11/21-04:25:54.429 498d1f Delete type=0 #57
+2026/11/21-04:25:54.430 498d1f Compacting 4@0 + 1@1 files
+2026/11/21-04:25:54.435 498d1f Generated table #61@0: 4 keys, 2293 bytes
+2026/11/21-04:25:54.435 498d1f Compacted 4@0 + 1@1 files => 2293 bytes
+2026/11/21-04:25:54.439 498d1f compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-04:25:54.439 498d1f Delete type=2 #60
+2026/11/21-04:25:54.439 498d1f Delete type=2 #58
+2026/11/21-04:25:54.440 498d1f Delete type=2 #56
+2026/11/21-04:25:54.440 498d1f Delete type=2 #54
+2026/11/21-04:25:54.440 498d1f Delete type=2 #52
+2026/11/21-04:36:54.389 498d1f Level-0 table #63: started
+2026/11/21-04:36:54.395 498d1f Level-0 table #63: 23310 bytes OK
+2026/11/21-04:36:54.398 498d1f Delete type=0 #59
+2026/11/21-04:47:54.386 498d1f Level-0 table #65: started
+2026/11/21-04:47:54.395 498d1f Level-0 table #65: 23316 bytes OK
+2026/11/21-04:47:54.400 498d1f Delete type=0 #62
+2026/11/21-04:58:54.381 498d1f Level-0 table #67: started
+2026/11/21-04:58:54.388 498d1f Level-0 table #67: 23331 bytes OK
+2026/11/21-04:58:54.391 498d1f Delete type=0 #64
+2026/11/21-05:09:54.394 49cfa9 Level-0 table #69: started
+2026/11/21-05:09:54.405 49cfa9 Level-0 table #69: 23317 bytes OK
+2026/11/21-05:09:54.412 49cfa9 Delete type=0 #66
+2026/11/21-05:09:54.414 49cfa9 Compacting 4@0 + 1@1 files
+2026/11/21-05:09:54.417 49cfa9 Generated table #70@0: 4 keys, 2292 bytes
+2026/11/21-05:09:54.418 49cfa9 Compacted 4@0 + 1@1 files => 2292 bytes
+2026/11/21-05:09:54.422 49cfa9 compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/11/21-05:09:54.423 49cfa9 Delete type=2 #63
+2026/11/21-05:09:54.423 49cfa9 Delete type=2 #61
+2026/11/21-05:09:54.423 49cfa9 Delete type=2 #65
+2026/11/21-05:09:54.423 49cfa9 Delete type=2 #67
+2026/11/21-05:09:54.423 49cfa9 Delete type=2 #69
+2026/11/21-05:20:54.393 498689 Level-0 table #72: started
+2026/11/21-05:20:54.398 498689 Level-0 table #72: 23314 bytes OK
+2026/11/21-05:20:54.402 498689 Delete type=0 #68

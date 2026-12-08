@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ingestion import DataSourceBase
+from ingestion.core.audio_repr import AudioReprMixin
+from ingestion.core.logs import make_item_record
 from ingestion.core.types import IngestionTask
+from ingestion.core.utils import url_id
 
 import hashlib
 
@@ -323,13 +326,14 @@ def extract_tickers_by_date(html: str):
     return normalized
 
 def download_earnings_transcript(
-        adapter, 
-        get_url_fn, 
-        base_dir, 
-        ticker, 
-        transcript_url, 
-        jitter_min=9, 
-        jitter_max=11
+        adapter,
+        get_url_fn,
+        base_dir,
+        ticker,
+        transcript_url,
+        jitter_min=9,
+        jitter_max=11,
+        fs=None,
     ):
 
     """
@@ -381,11 +385,20 @@ def download_earnings_transcript(
         if not transcript_parsed:
             return None, False, "no_transcript"
 
-        fs.upsert_json_records(
+        (fs or globals()["fs"]).upsert_json_records(
             filepath,
             transcript_parsed,
             key='id'
         )
+
+        # Raw source HTML, never modified: the pristine copy the
+        # parsed JSON is restored from. Written once; never
+        # overwritten, so a bad migration can never destroy the
+        # original source.
+        raw_html_path = os.path.splitext(filepath)[0] + ".html"
+        if not os.path.exists(raw_html_path):
+            with open(raw_html_path, "w", encoding="utf-8") as f:
+                f.write(url_html)
 
         # --- Jitter delay only after success ---
         time.sleep(random.uniform(jitter_min, jitter_max))
@@ -511,29 +524,25 @@ def dedupe_by_key(records, key):
 
     return result
 
-def fetch_transcripts_for_ticker(
-        adapter, 
-        get_url_fn, 
-        ticker: str, 
-        base_dir: str,
+def discover_transcripts_for_ticker(
+        adapter,
+        get_url_fn,
+        ticker: str,
         max_links=2,
     ) -> List[Dict[str, Any]]:
-
     """
-    Defensive transcript fetcher.
-    - Validates keys before accessing them
-    - Skips malformed entries
-    - Normalizes transcript URLs
-    - Uses adapter.parse_transcript_fn inside download_earnings_transcript
+    Discovery only — no download. Returns transcript entries
+    (ticker/company/date/quarter/year/transcript_url) for a
+    ticker. fetch() uses this; the download happens in
+    apply_update() via download_earnings_transcript().
     """
-
     url_indices = adapter.build_index_urls_fn(ticker)
 
     if not url_indices:
         return []
 
     html = get_url_fn(url_indices[0])
-    
+
     if not html:
         return []
 
@@ -546,51 +555,54 @@ def fetch_transcripts_for_ticker(
     results = []
 
     for entry in entries[:max_links]:
-
-        # --- Defensive key extraction ---
         date_str = entry.get("date")
         quarter = entry.get("quarter")
         year = entry.get("year")
         transcript_href = entry.get("transcript_href")
         company = entry.get("company")
 
-        # Skip entries missing critical fields
         if not transcript_href:
             continue
 
-        # --- Normalize transcript URL ---
         if adapter.base_url not in transcript_href:
             full_url = adapter.base_url.rstrip("/") + "/" + transcript_href.lstrip("/")
         else:
             full_url = transcript_href
-
-        # --- Download transcript ---
-        filepath, downloaded, status = download_earnings_transcript(
-            adapter,
-            get_url_fn,
-            base_dir,
-            ticker,
-            full_url,
-        )
 
         results.append({
             "ticker": ticker,
             "company": company,
             "date": date_str,
             "quarter": quarter,
-            "year":year,
+            "year": year,
             "transcript_url": full_url,
-            "filepath": filepath,
-            "downloaded": downloaded,
-            "status": status,
         })
 
     return results
 
 
-def url_id(url: str) -> str:
-    h = hashlib.sha256(url.encode("utf-8")).hexdigest()
-    return h[:16]   # 16 chars = 64 bits of collision resistance
+def fetch_transcripts_for_ticker(
+        adapter,
+        get_url_fn,
+        ticker: str,
+        base_dir: str,
+        max_links=2,
+        fs=None,
+    ) -> List[Dict[str, Any]]:
+    """
+    Defensive transcript fetcher (discovery + download).
+    Kept for direct use; fetch() no longer calls it —
+    it uses discover_transcripts_for_ticker() and lets
+    apply_update() do the download.
+    """
+    results = []
+    for item in discover_transcripts_for_ticker(adapter, get_url_fn, ticker, max_links):
+        filepath, downloaded, status = download_earnings_transcript(
+            adapter, get_url_fn, base_dir, ticker, item["transcript_url"], fs=fs,
+        )
+        results.append({**item, "filepath": filepath, "downloaded": downloaded, "status": status})
+    return results
+
 
 class TranscriptSiteAdapter:
     """
@@ -613,6 +625,12 @@ class TranscriptSiteAdapter:
         self.parse_transcript_fn = parse_transcript_fn
         self.normalize_href_fn = normalize_href_fn or self.default_normalize
 
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "base_url": self.base_url,
+        }
+
     def default_normalize(self, href: str) -> str:
         if href.startswith("http://") or href.startswith("https://"):
             return href
@@ -621,7 +639,7 @@ class TranscriptSiteAdapter:
         return f"{self.base_url}/{href}"
 
 
-class DataSourceEarningsTranscript(DataSourceBase):
+class DataSourceEarningsTranscript(AudioReprMixin, DataSourceBase):
     """
     Ingestion source for earnings transcripts.
 
@@ -634,6 +652,8 @@ class DataSourceEarningsTranscript(DataSourceBase):
         src.run(mode="recent", page=0)
     """
 
+    repr_slots = ["audio", "audio_id"]
+
     def __init__(
         self,
         name: str,
@@ -645,17 +665,25 @@ class DataSourceEarningsTranscript(DataSourceBase):
         log_path: str,
         index_path: str,
         destination_root: Optional[str] = None,
+        fs: Any = None,
         config: Optional[Dict[str, Any]] = None,
     ):
-        super().__init__(name=name, log_path=log_path, config=config)
+        # destination_root is kept only so old call sites keep
+        # working; destination was removed from the base and
+        # this value is ignored.
+        super().__init__(
+            name=name,
+            log_path=log_path,
+            index_path=index_path,
+            fs=fs or globals()["fs"],
+            adapter=adapter,
+            config=config,
+        )
 
         self.ds_audio_yt = ds_audio_yt
         self.ds_audio_web = ds_audio_web
         self.base_dir = base_dir
-        self.index_path = index_path
         self.get_url_fn = get_url_fn
-        self.destination = None  # optional
-        self.adapter = adapter
 
     def update(self):
 
@@ -671,290 +699,165 @@ class DataSourceEarningsTranscript(DataSourceBase):
 
         return results
 
-    def add_repr_audio(self, transcript_id, value):
+    # add_repr_audio / process_audio / has_audio_repr /
+    # has_audio_id come from AudioReprMixin.
 
-        self.edit_log(transcript_id, ['_reprs','audio'], value)
-
-
-    def process_audio(self, transcript_id, transcribe=False):
-
-        log_record = self.retrieve_log({'id':transcript_id})
-
-        if not log_record:
-            
-            raise ValueError("transcript id not found")
-        
-        log_meta = self.get_log_metadata(log_record)
-
-        if not log_meta['has_audio_repr']:
-
-            print("event_id has no audio information")
-            return None
-
-        link_audio = log_meta['_reprs']['audio']
-
-        if 'youtube' in link_audio:
-
-            self.ds_audio_yt.run(
-                mode="single_video", 
-                url=link_audio
-            )
-
-            if transcribe:
-
-                self.ds_audio_yt.transcribe(
-                    link_audio
-                )
-
-            audio_info = self.ds_audio_yt.get_url_info(
-                link_audio
-            )
-
-            if audio_info['fpath_audio']:
-
-                self.edit_log(
-                    transcript_id, 
-                    ['_reprs','audio_id'], 
-                    audio_info['id']
-                )
-
-        else:
-
-            self.ds_audio_web.run(
-                mode="single_video", 
-                url=link_audio
-            )
-
-            if transcribe:
-
-                self.ds_audio_web.transcribe(
-                    link_audio
-                )
-
-            audio_info = self.ds_audio_web.get_url_info(
-                link_audio
-            )
-
-            if audio_info['fpath_audio']:
-
-                self.edit_log(
-                    transcript_id, 
-                    ['_reprs','audio_id'], 
-                    audio_info['id']
-                )
-
-        return audio_info 
+    def _item_record(self, status: str, description: str = "", apply_result: Any = None):
+        # Old log name/text, preserved: name "DPZ Q2 2026",
+        # description "Domino's DPZ 2026-07-13 Q2 2026".
+        m = self.context.metadata
+        ticker_val = m.get("ticker") or ""
+        quarter_val = m.get("quarter")
+        year_val = m.get("year")
+        return make_item_record(
+            id=self.context.task_id,
+            name=" ".join([ticker_val, 'Q' + str(quarter_val) if quarter_val is not None else "", str(year_val or "")]).strip(),
+            description=description or " ".join([
+                m.get("company") or "", ticker_val, m.get("date") or "",
+                'Q' + str(quarter_val) if quarter_val is not None else "", str(year_val or ""),
+            ]).strip(),
+            metadata=dict(m),
+            source=self.name,
+            status=status,
+        )
 
     # ------------------------------------------------------------
-    # FETCH PHASE → EMIT TASKS + WRITE DOWNLOAD LOG
+    # FETCH (PURE TASK SELECTION — discovery only, no download,
+    # no log write). The download happens in apply_update().
     # ------------------------------------------------------------
-
-    def get_log_metadata(self, log_record):
-
-        meta_extension = {
-            'has_audio_repr':False,
-            'has_audio_id':False,
-        }
-
-        log_record.update(meta_extension)
-
-        link_audio = log_record.get('_reprs',{}).get('audio','')
-        link_audio_id = log_record.get('_reprs',{}).get('audio_id','')
-
-        log_record['has_audio_repr'] = (len(link_audio)>5)
-        log_record['has_audio_id'] = (len(link_audio_id)>5)
-
-        return log_record
-    
     def fetch(
         self,
         mode: str,
         ticker: Optional[str] = None,
-        days_back = 1,
-        records_per_day = 1
+        days_back=1,
+        records_per_day=1,
     ) -> List[IngestionTask]:
 
-        # -------------------------
-        # Mode: ticker
-        # -------------------------
-
         if mode == "refresh_index":
-        
-            index_html = self.get_url_fn(
-                self.config["index_url"]
-            )
-
-            index_records = extract_tickers_by_date(index_html)
-
-            fs.upsert_json_records(
-                self.index_path,
-                index_records,
-                key="id",
-            )
-
+            index_html = self.get_url_fn(self.config["index_url"])
+            raw_records = extract_tickers_by_date(index_html)
+            # IndexRecord shape: id is ticker_date, title is the
+            # company name, source_url is the ticker transcripts
+            # page; ticker/name live in metadata.
+            index_records = []
+            for rec in raw_records:
+                ticker_val = rec.get("ticker")
+                urls = self.adapter.build_index_urls_fn(ticker_val) if ticker_val else []
+                index_records.append({
+                    "id": rec["id"],
+                    "title": rec.get("name") or ticker_val,
+                    "date": rec.get("date"),
+                    "source_url": urls[0] if urls else "",
+                    "metadata": {"ticker": ticker_val, "name": rec.get("name")},
+                })
+            self.upsert_index_records(index_records)
             return []
 
-        
-        index_records = fs.read_json(self.index_path)
-    
         if mode == "ticker":
-
             if not ticker:
-
                 raise ValueError("ticker is required when mode='ticker'")
-            
-            results = fetch_transcripts_for_ticker(
-                self.adapter, 
-                self.get_url_fn, 
-                ticker, 
-                self.base_dir
+            items = discover_transcripts_for_ticker(
+                self.adapter, self.get_url_fn, ticker, max_links=2,
             )
+            return [self._make_task(item, mode) for item in items]
 
         if mode == "incremental":
-
+            index_records = self.read_index()
             list_dates = dates_within(days_back)
-            results = []
-
+            tasks = []
+            # Per-ticker fetch failures, recorded as error tasks (the
+            # docket fetch's shape) so one bad ticker never stops the
+            # day's fetch for every other ticker. (Robustness pass,
+            # 2026-11-28; re-applied to the live file 2026-11-29 —
+            # the first build landed on a stale pre-mixin copy.)
+            fetch_errors = []
             for d in list_dates:
-
-                print(d)
-                
                 ticker_records = [
-                    c for c in index_records if c['date']==d
+                    r for r in index_records
+                    if (r.get("date") == d)
                 ]
-
                 for r in ticker_records[:records_per_day]:
+                    ticker_val = (r.get("metadata") or {}).get("ticker") or r.get("ticker")
+                    if not ticker_val:
+                        continue
+                    try:
+                        items = discover_transcripts_for_ticker(
+                            self.adapter, self.get_url_fn, ticker_val,
+                            max_links=records_per_day,
+                        )
+                        tasks.extend(self._make_task(item, mode) for item in items)
+                    except Exception as e:
+                        # One bad ticker (index page down, parse
+                        # crash, malformed discovery) must not stop
+                        # the day's fetch. The ticker is retried next
+                        # run — still unprocessed in the index — and
+                        # the failure is visible as an error task.
+                        fetch_errors.append({
+                            "id": f"earnings:{ticker_val}:{d}",
+                            "status": "error",
+                            "metadata": {
+                                "ticker": ticker_val,
+                                "date": d,
+                                "source": self.adapter.name,
+                                "mode": mode,
+                                "error": f"{type(e).__name__}: {e}",
+                            },
+                        })
+            tasks.extend(fetch_errors)
+            return tasks
 
-                    ticker = r['ticker']
+        raise ValueError(f"Unknown mode: {mode}")
 
-                    print(ticker)
-                    
-                    results_t = fetch_transcripts_for_ticker(
-                        self.adapter, 
-                        self.get_url_fn, 
-                        ticker, 
-                        self.base_dir,
-                        max_links=records_per_day,
-                    )
-
-                    results.extend(results_t)
-
-        # -------------------------
-        # Mode: recent
-        # -------------------------
-
-        # Defensive: ensure results is a list
-        if not isinstance(results, list):
-            return []
-
-        tasks: List[IngestionTask] = []
-        download_log: List[Dict[str, Any]] = []
-
-        for item in results:
-
-            # Defensive extraction of keys
-            status = item.get("status")
-            filepath = item.get("filepath")
-
-            ticker_val = item.get("ticker")
-            company_val = item.get("company")
-            date_val = item.get("date")
-            quarter_val = item.get("quarter")
-            year_val = item.get("year")
-            transcript_url = item.get("transcript_url")
-
-            # Skip malformed entries
-            if not transcript_url:
-                continue
-
-            # Normalize status
-            if status == "exists":
-                task_status = "exists"
-            elif isinstance(status, str) and status.startswith("error"):
-                task_status = "error"
-            else:
-                task_status = "pending"
-
-            metadata = {
-                "ticker": ticker_val,
-                "company": company_val,
-                "date": date_val,
-                "quarter": quarter_val,
-                "year": year_val,
+    def _make_task(self, item, mode):
+        transcript_url = item.get("transcript_url")
+        if not transcript_url:
+            raise ValueError(f"discovered transcript missing transcript_url: {item}")
+        return {
+            "id": url_id(transcript_url),
+            "status": "pending",
+            "metadata": {
+                "ticker": item.get("ticker"),
+                "company": item.get("company"),
+                "date": item.get("date"),
+                "quarter": item.get("quarter"),
+                "year": item.get("year"),
                 "transcript_url": transcript_url,
                 "source": self.adapter.name,
                 "mode": mode,
-            }
-
-            destination_info = {
-                "source_path": filepath,
-                "subfolder": f"{ticker_val}/transcripts" if ticker_val else "",
-                "filename": Path(filepath).name if filepath else "",
-            }
-
-            # Build ingestion task
-            task: IngestionTask = {
-                "status": task_status,
-                "metadata": metadata,
-                "destination_info": destination_info,
-            }
-
-            if task_status == "error":
-                task["error"] = status
-
-            tasks.append(task)
-
-            # Build canonical log entry
-            log_entry = {
-                "id": url_id(transcript_url),
-                "name": " ".join([
-                    ticker_val or "",
-                    'Q' + str(quarter_val) or "",
-                    str(year_val) or "",
-                ]).strip(),
-                "text": " ".join([
-                    company_val or "",
-                    ticker_val or "",
-                    date_val or "",
-                    'Q' + str(quarter_val) or "",
-                    str(year_val) or "",
-                ]).strip(),
-                "metadata": {
-                    "ticker": ticker_val,
-                    "company": company_val,
-                    "date": date_val,
-                    "quarter": quarter_val,
-                    "year":year_val,
-                    "transcript_url": transcript_url,
-                    "filepath": filepath,
-                    "downloaded": (task_status == "pending"),
-                    "status": status,
-                },
-                "_reprs":{}
-            }
-
-            download_log.append(log_entry)
-
-        # ------------------------------------------------------------
-        # WRITE DOWNLOAD LOG (deterministic)
-        # ------------------------------------------------------------
-        fs.upsert_json_records(
-            self.log_path,
-            download_log,
-            key="id",
-        )
-
-        return tasks
-
+            },
+        }
 
     # ------------------------------------------------------------
-    # APPLY PHASE (optional)
+    # APPLY (REAL INGESTION — download happens here)
     # ------------------------------------------------------------
     def apply_update(self):
-        return self.context.metadata
+        metadata = self.context.metadata
+        ticker_val = metadata["ticker"]
+        transcript_url = metadata["transcript_url"]
+
+        filepath, downloaded, status = download_earnings_transcript(
+            self.adapter, self.get_url_fn, self.base_dir,
+            ticker_val, transcript_url, fs=self.fs,
+        )
+        if status in ("no_transcript", "invalid_url") or (
+            isinstance(status, str) and status.startswith("error")
+        ):
+            # Base _run_task catches this and writes an error
+            # item record.
+            raise RuntimeError(f"download failed for {transcript_url}: {status}")
+
+        # "exists" is not an error here: the file is already
+        # on disk, so finalize() writes a completed record
+        # for it (downloaded=False in metadata).
+        metadata.update({
+            "filepath": filepath,
+            "downloaded": downloaded,
+            "status": status,
+        })
+        return metadata
 
 
-    def get_transcript(
+    def _get_transcript_records(
         self,
         transcript_id,
     ):
@@ -973,7 +876,7 @@ class DataSourceEarningsTranscript(DataSourceBase):
             )
         
         # load transcript
-        transcript_raw = fs.read_json(fpath)
+        transcript_raw = self.fs.read_json(fpath)
         
         if not isinstance(transcript_raw, list):
             raise ValueError(

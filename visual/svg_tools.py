@@ -406,6 +406,7 @@ def img_downscale(input_path, output_path, target_w = 288, target_h = 288):
 # Utility: sample average color inside a polygon
 # ------------------------------------------------------------
 def _sample_color(arr, poly_pts, w, h):
+    
     xs = poly_pts[:, 0]
     ys = poly_pts[:, 1]
 
@@ -727,7 +728,16 @@ def smart_resize_svg(
     if _strip_namespace(root.tag) != "svg":
         raise ValueError("File does not contain an <svg> root element")
 
+    # Idempotency: the output filename is {stem}_{w}_{h}[_white]{ext}.
+    # If the input already carries the suffix this call would append,
+    # it is already resized to the requested size — return it unchanged
+    # instead of appending the suffix again.
+    expected_suffix = f"_{new_width}_{new_height}" + ("_white" if all_white else "")
+    if path.stem.endswith(expected_suffix):
+        return str(path)
+
     width_attr = root.get("width")
+
     height_attr = root.get("height")
     viewbox_attr = root.get("viewBox")
 

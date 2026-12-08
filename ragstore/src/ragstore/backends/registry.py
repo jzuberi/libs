@@ -17,11 +17,28 @@ _REGISTRY = {
     },
     "earnings":{
         "transcripts":"/Users/pense/projects/content/earnings_calls/data/rag/transcripts/",
-        "hooks":"/Users/pense/projects/content/earnings_calls/data/rag/hooks/"
+        "hooks":"/Users/pense/projects/content/earnings_calls/data/rag/hooks/",
     },
     "congress":{
         "house_transcripts":"/Users/pense/projects/content/congress/data/rag/house_transcripts/",
-    }
+    },
+    "house":{
+        "threads":"/Users/pense/projects/content/congress/house/data_house/disc/rag/threads/",
+        "transcript":"/Users/pense/projects/content/congress/house/data_house/disc/rag/transcript/",
+    },
+    "senate":{
+            "threads":"/Users/pense/projects/content/congress/senate/data_senate/disc/rag/threads/",
+            "transcript":"/Users/pense/projects/content/congress/senate/data_senate/disc/rag/transcript/",
+        },
+    "earnings_calls":{
+        "threads":"/Users/pense/projects/content/earnings_calls/data/disc/rag/threads/",
+        "transcript":"/Users/pense/projects/content/earnings_calls/data/disc/rag/transcript/",
+    },
+    "supreme_court":{
+        "threads":"/Users/pense/projects/content/supreme_court/disc/rag/threads/",
+        "transcript":"/Users/pense/projects/content/supreme_court/disc/rag/transcript/",
+    },
+    
 }
 
 def _resolve_path(project: str, collection: str) -> Path:

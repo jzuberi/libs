@@ -2,6 +2,7 @@ from bs4 import BeautifulSoup
 from datetime import datetime
 from typing import List, Dict, Any, Callable
 import os, sys
+import re
 import shutil
 
 from pathlib import Path
@@ -10,13 +11,147 @@ import json
 
 
 from ingestion import DataSourceBase
+from ingestion.core.audio_repr import AudioReprMixin
+from ingestion.sources.congress_transcript import CongressTranscriptMixin
 from ingestion.core.types import IngestionTask
 
 from file_ops import FileOps, jsonable, list_files
+from file_ops.utils import normalize_transcript_text
 
 home_dir = '/Users/pense/projects/'
 path_home_dir = Path(home_dir)
 fs = FileOps(path_home_dir)
+
+# ------------------------------------------------------------
+# Title normalization (hearing titles arrive ALL CAPS from
+# congress.gov). Title-case: capitalize each word's first letter,
+# except minor words (short articles / conjunctions /
+# prepositions), which stay lowercase. The first word is always
+# capitalized, "I" is always capitalized, and known acronyms stay
+# all-caps. Idempotent.
+#
+# Why minor words, not pure length: a length rule would wrongly
+# lowercase short content words like "Act" (Patriot Act), "War",
+# "Tax". The minor-words set is the standard title-case set, all
+# 3 letters or fewer. Extend MINOR_WORDS / ACRONYMS as new words
+# show up in titles.
+# ------------------------------------------------------------
+MINOR_WORDS = {
+    "a", "an", "the",
+    "and", "but", "or", "nor", "for", "so", "yet",
+    "as", "at", "by", "in", "of", "on", "to", "up",
+    "via", "per", "vs",
+}
+
+ACRONYMS = {
+    "USA", "US", "UK", "EU", "UN", "NATO", "ASEAN", "USMCA",
+    "FBI", "CIA", "DOJ", "DHS", "DOD", "IRS", "EPA", "FDA",
+    "SEC", "FCC", "FTC", "NASA", "NSA", "TSA", "ICE", "ATF",
+    "DEA", "DEI", "CDC", "NIH", "FEMA", "SBA", "VA", "HUD", "DOE",
+    "DOT", "HHS", "OMB", "GAO", "CBO", "CRS", "COVID", "AI",
+    "GPS", "DNA", "CJIS", "CFIUS", "CISA", "CBP", "USCIS",
+    "FAA", "FERC", "FINRA", "MSRB", "NVRA", "OSHA", "NHTSA",
+    "CFPB", "CFTC", "FECA", "FLSA", "ERISA", "FERPA", "PPRA",
+    "EBSA", "NAHLN", "SRMA", "VBA", "VHA", "VISN", "BIE",
+    "EHR", "EHRM", "USAID", "USDA", "CCP", "PRC", "CPC",
+    "DNC", "RNC", "JFK", "MLK", "DOGE", "IP", "IRA", "ISS",
+    "NCAA", "NIL", "NLRB", "NPR", "PBS", "NGO", "TBI",
+    "UAS", "WIOA", "CTE", "SBIR", "STTR", "SBLC", "CEASE",
+    "ACES", "ALS", "AAM", "CDL", "EAP", "FL", "TX", "GA", "II", "III", "IV",
+}
+
+# Words whose correct casing is neither all-caps nor title case,
+# so neither ACRONYMS nor the default rule can fix them:
+# FirstNet is a camelCase brand, LERs keeps a lowercase s.
+# Checked on the lowercased core.
+EXACT_CASE = {
+    "firstnet": "FirstNet",
+    "lers": "LERs",
+}
+
+# Matching surrounding quote pairs to strip. Only a pair that
+# opens AND closes the title is removed; inner quotes (like the
+# apostrophe in "Court's") are untouched. Repeatedly, so a
+# double-wrapped title loses both layers.
+QUOTE_PAIRS = {
+    "\u201c": "\u201d",  # curly double
+    '"': '"',            # straight double
+    "\u2018": "\u2019",  # curly single
+    "'": "'",            # straight single
+    "\u00ab": "\u00bb",  # guillemet
+}
+
+
+def _strip_surrounding_quotes(s):
+    s = s.strip()
+    stripped = True
+    while stripped:
+        stripped = False
+        for open_q, close_q in QUOTE_PAIRS.items():
+            if len(s) >= 2 and s.startswith(open_q) and s.endswith(close_q):
+                s = s[1:-1].strip()
+                stripped = True
+                break
+    return s
+
+
+def _title_word(word, is_first):
+    # Hyphenated: each part gets the rule, but the first part is
+    # always capitalized ("RE-ELECTION" -> "Re-Election").
+    if "-" in word:
+        parts = word.split("-")
+        return "-".join(
+            _title_word(p, is_first=(is_first and i == 0))
+            for i, p in enumerate(parts)
+        )
+    # Split off leading/trailing punctuation; casing applies to
+    # the alphabetic core only.
+    m = re.match(r"^([^A-Za-z0-9]*)([A-Za-z0-9][A-Za-z0-9']*)([^A-Za-z0-9]*)$", word)
+    if not m:
+        return word
+    pre, core, post = m.groups()
+    if core.upper() in ACRONYMS:
+        return pre + core.upper() + post
+    if core.lower() in EXACT_CASE:
+        return pre + EXACT_CASE[core.lower()] + post
+    # Fiscal-year words: "Fy26" -> "FY26" (the digits stop the
+    # acronym check from matching, and title-casing gives "Fy26").
+    m_fy = re.match(r"(?i)^fy(\d+)$", core)
+    if m_fy:
+        return pre + "FY" + m_fy.group(1) + post
+    if core.upper() == "I":
+        return pre + "I" + post
+    if is_first or core.lower() not in MINOR_WORDS:
+        return pre + core[:1].upper() + core[1:].lower() + post
+    return pre + core.lower() + post
+
+
+def normalize_title(title):
+    """Title-case a hearing title. Strips surrounding quotes
+    first, then title-cases. Idempotent."""
+    if not title:
+        return title
+    title = _strip_surrounding_quotes(title)
+    words = title.split()
+    return " ".join(_title_word(w, i == 0) for i, w in enumerate(words))
+
+
+# process_audio routes on "youtube" in the URL (yt-dlp path) vs
+# anything else (web path), so a youtu.be short link would be
+# misrouted to the web downloader. Canonicalize short links to
+# the full watch form everywhere a URL enters the repr.
+_YOUTUBE_SHORT_RE = re.compile(r"https?://youtu\.be/([A-Za-z0-9_-]+)")
+
+
+def _normalize_youtube_url(url):
+    if not isinstance(url, str):
+        return ''
+    url = url.strip()
+    m = _YOUTUBE_SHORT_RE.match(url)
+    if m:
+        return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return url
+
 
 class HouseTranscriptsAdapter:
     name = "house"
@@ -30,6 +165,12 @@ class HouseTranscriptsAdapter:
         self.base_url = base_url.rstrip("/")
         self.index_table_selector = index_table_selector
         self.text_suffix = text_suffix
+
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "name": "house",
+            "base_url": self.base_url,
+        }
 
     
 
@@ -366,7 +507,7 @@ class HouseTranscriptsAdapter:
         return {
             "event_id": discovery["event_id"],
             "source_url": discovery["detail_url"],
-            "title": discovery["title"],
+            "title": normalize_title(discovery["title"]),
             "date": discovery["date"],
             "committee": discovery["committee"],
             "subcommittee": detail.get("subcommittee"),
@@ -384,13 +525,18 @@ class HouseTranscriptsAdapter:
         }
 
 
-class DataSourceCongressHouseTranscripts(DataSourceBase):
+class DataSourceCongressHouseTranscripts(CongressTranscriptMixin, AudioReprMixin, DataSourceBase):
     """
     Ingestion subclass for House hearing transcripts.
     Clean + minimal version:
     - fetch(): discovery + task selection
     - apply_update(): ingest ONE hearing, save normalized only
+
+    Migrated to DataSourceBase v2. Natural id is the Congress
+    event_id (int) — kept as-is so existing log files stay
+    readable. Audio handling comes from AudioReprMixin.
     """
+    repr_slots = ["audio", "audio_id"]
 
     def __init__(
         self,
@@ -402,95 +548,100 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
         log_path: str,
         index_path: str,  # persistent index store
         base_dir: str,           # where normalized files go
+        fs: Any = None,
         config: Dict[str, Any] = None,
     ):
-        super().__init__(name=name, log_path=log_path, config=config)
+        super().__init__(
+            name=name,
+            log_path=log_path,
+            index_path=index_path,
+            fs=fs or globals()["fs"],
+            adapter=adapter,
+            config=config,
+        )
 
         self.ds_audio_yt = ds_audio_yt
         self.ds_audio_web = ds_audio_web
-        self.adapter = adapter
         self.get_url_fn = get_url_fn
-        self.index_path = index_path
         self.base_dir = Path(base_dir)
 
-    def update(self):
+    def update(self, max_tasks=5):
 
         self.run(
             mode="refresh_index",
         )
 
         results = self.run(
-            mode="incremental", 
-            max_tasks=5
+            mode="incremental",
+            max_tasks=max_tasks
         )
 
         return results
 
-    def get_repr_audio(self, event_id):
-            
-        log = self.retrieve_log({'id':event_id})
+    # get_repr_audio / process_audio / update_audio_repr come
+    # from AudioReprMixin.
 
-        if not log:
-            return ''
+    def _reprs_for(self, apply_result=None):
+        # At finalize time normalized.json has just been written
+        # by apply_update(), so the audio URL is available here.
+        # This replaces the old ingest_log override.
+        url_audio = self.get_repr_audio_from_norm(self.context.task_id)
+        return {"audio": url_audio} if url_audio else {}
 
-        link_audio = log.get('_reprs',{}).get('audio','')
-
-        return(link_audio)
+    def _metadata_extension(self, log_record):
+        ext = super()._metadata_extension(log_record)
+        event_id = str(log_record['id'])
+        fpath_hearing = self.base_dir / event_id / "normalized.json"
+        ext["has_transcript"] = fpath_hearing.exists()
+        return ext
 
     def get_repr_audio_from_norm(self, event_id):
-        
+
         dpath_event = self.base_dir / str(event_id)
         fpath_norm = dpath_event / 'normalized.json'
-        
-        has_normalized_json = fpath_norm in list_files(dpath_event)
-        
-        if not has_normalized_json:
-            return ''
-            
-        norm = fs.read_json(fpath_norm)
 
+        has_normalized_json = fpath_norm in list_files(dpath_event)
+
+        if has_normalized_json:
+            norm = self.fs.read_json(fpath_norm)
+
+            try:
+                url_audio = norm.get('video_info', {}).get('youtube_url', '')
+
+                if isinstance(url_audio, str) and url_audio:
+                    return _normalize_youtube_url(url_audio)
+            except Exception:
+                pass
+
+        # Fallback: hand-maintained video links, for the many
+        # House hearings whose congress.gov page carries no video.
+        # The scraped video_info wins when present; this only
+        # fills gaps. The log's _reprs (written at ingest via
+        # _reprs_for) is the single source of truth downstream —
+        # this method is the ingest-time resolver, not a live
+        # read path.
+        return self._manual_video_url(event_id)
+
+    def _manual_video_url(self, event_id):
+        """YouTube URL for one event from the hand-maintained
+        video_links.json ({event_id: youtube_url}), '' when the
+        file or the entry is missing. Lives at
+        <data dir>/video_links.json — next to, not inside, the
+        hearings dir — so a re-ingest (which rewrites
+        normalized.json) can never clobber it. Keys are strings;
+        House event ids are ints, so the lookup is str()."""
+        fpath_links = Path(self.base_dir).parent / "video_links.json"
+        if not fpath_links.exists():
+            return ''
         try:
-            url_audio = norm.get('video_info',{}).get('youtube_url',{})
-
-            if url_audio:
-                return url_audio
-            else:
-                return ''
-        except:
+            links = json.loads(fpath_links.read_text(encoding="utf-8"))
+        except Exception:
             return ''
+        url = links.get(str(event_id), '')
+        if not isinstance(url, str) or not url:
+            return ''
+        return _normalize_youtube_url(url)
 
-    def get_transcript(self, transcript_id):
-
-        dpath_event = self.base_dir / str(transcript_id)
-        fpath_norm = dpath_event / 'normalized.json'
-        
-        has_normalized_json = fpath_norm in list_files(dpath_event)
-        
-        if not has_normalized_json:
-            return None
-            
-        norm = fs.read_json(fpath_norm)
-
-        transcript_meta = {
-            k: v for k, v in norm.items() if k not in {"transcript_text"}
-        }
-
-
-        transcript_segments = gen_transcript_segments(
-            norm['transcript_text']
-        )
-
-        transcript = []
-        for seg in transcript_segments:
-            speaker = seg["speaker"]
-    
-            transcript.append({
-                "speaker": speaker,
-                "content": ' '.join(seg["lines"]),
-                "id": len(transcript) + 1  # simple sequential ID
-            })
-
-        return transcript, transcript_meta
 
 
     # ------------------------------------------------------------
@@ -500,22 +651,22 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
         path = Path(self.index_path)
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-            fs.write_json(path, [])  # initialize empty index list
-    
+            self.fs.write_json(path, [])  # initialize empty index list
+
     def _ensure_log_store(self):
         path = Path(self.log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-    
+
         if not path.exists():
-            fs.write_json(path, [])
+            self.fs.write_json(path, [])
             return
-    
+
         # file exists: ensure valid JSON
         try:
             with path.open("r", encoding="utf-8") as f:
                 json.load(f)
         except json.JSONDecodeError:
-            fs.write_json(path, [])
+            self.fs.write_json(path, [])
 
     def get_hearing_info(self, event_id: str = None):
 
@@ -523,7 +674,7 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
 
             fpath_hearing = self.base_dir / str(event_id) / 'normalized.json'
 
-            h = fs.read_json(fpath_hearing)
+            h = self.fs.read_json(fpath_hearing)
 
             if h:
 
@@ -534,122 +685,6 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
 
         raise ValueError(f"Need event_id")
 
-
-    def get_log_metadata(self, log_record):
-
-        event_id = str(log_record['id'])
-
-        meta_extension = {
-            'has_transcript':False,
-            'has_audio_repr':False,
-            'has_audio_id':False,
-        }
-
-        log_record.update(meta_extension)
-
-        fpath_hearing = self.base_dir / event_id / "normalized.json"
-
-        try:
-            meta_record = log_record.get('metadata',{})
-            log_record.update(meta_record)
-            
-        except Exception as e:
-            print('log metadata error')
-            print(e)
-            return log_record
-
-        if not fpath_hearing.exists():
-            return log_record
-
-        else:
-            log_record['has_transcript'] = True
-
-        link_audio = log_record.get('_reprs',{}).get('audio','')
-        link_audio_id = log_record.get('_reprs',{}).get('audio_id','')
-
-        log_record['has_audio_repr'] = (len(link_audio)>5)
-        log_record['has_audio_id'] = (len(link_audio_id)>5)
-
-        return log_record
-
-    def process_audio(self, transcript_id, transcribe=False):
-
-        log_record = self.retrieve_log({'id':transcript_id})
-
-        if not log_record:
-            
-            raise ValueError("transcript id not found")
-        
-        log_meta = self.get_log_metadata(log_record)
-
-        if not log_meta['has_audio_repr']:
-
-            print("event_id has no audio information")
-            return None
-
-        link_audio = log_meta['_reprs']['audio']
-
-        if 'youtube' in link_audio:
-
-            self.ds_audio_yt.run(
-                mode="single_video", 
-                url=link_audio
-            )
-
-            if transcribe:
-
-                self.ds_audio_yt.transcribe(
-                    link_audio
-                )
-
-            audio_info = self.ds_audio_yt.get_url_info(
-                link_audio
-            )
-
-            if audio_info['fpath_audio']:
-
-                self.edit_log(
-                    transcript_id, 
-                    ['_reprs','audio_id'], 
-                    audio_info['id']
-                )
-
-        else:
-
-            self.ds_audio_web.run(
-                mode="single_video", 
-                url=link_audio
-            )
-
-            if transcribe:
-
-                self.ds_audio_web.transcribe(
-                    link_audio
-                )
-
-            audio_info = self.ds_audio_web.get_url_info(
-                link_audio
-            )
-
-            if audio_info['fpath_audio']:
-
-                self.edit_log(
-                    transcript_id, 
-                    ['_reprs','audio_id'], 
-                    audio_info['id']
-                )
-
-        return audio_info 
-
-    def update_audio_repr(
-        self,
-        event_id,
-        url_audio,
-    ):
-
-        self.edit_log(event_id, ['_reprs','audio'], url_audio)
-
-        print('audio updated')
 
     # ------------------------------------------------------------
     # FETCH (PURE TASK SELECTION)
@@ -676,63 +711,126 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
             index_html = self.get_url_fn(self.config["index_url"])
 
             new_records = self.adapter.parse_index(index_html)
-    
-            # Make records JSON-serializable
-            serializable_records = []
+
+            # IndexRecord shape: id is the event_id, source_url
+            # is canonical; committee/detail/related live in
+            # metadata. Date is stored as an ISO string.
+            index_records = []
             for rec in new_records:
-                rec = dict(rec)
                 d = rec.get("date")
                 if isinstance(d, date):
-                    rec["date"] = d.isoformat()
-                serializable_records.append(rec)
-    
-            fs.upsert_json_records(
-                self.index_path,
-                serializable_records,
-                key="event_id",
-            )
+                    d = d.isoformat()
+                index_records.append({
+                    "id": rec["event_id"],
+                    "title": normalize_title(rec["title"]),
+                    "date": d,
+                    "source_url": rec["detail_url"],
+                    "metadata": {
+                        "event_id": rec["event_id"],
+                        "committee": rec.get("committee"),
+                        "detail_url": rec["detail_url"],
+                        "related_items": rec.get("related_items", []),
+                    },
+                })
+
+            self.upsert_index_records(index_records)
             return []
-    
-    
+
+
         # ------------------------------------------------------------
         # DEFAULT: load existing index only
         # ------------------------------------------------------------
 
-        index_records = fs.read_json(self.index_path)
-    
+        # read_index() handles both the v2 list form and legacy
+        # records (event_id/detail_url top-level).
+        index_records = [self._discovery(r) for r in self.read_index()]
+
         # Load existing ingested IDs
         existing_ids = {log["id"] for log in self.retrieve_logs()}
-    
+
         # Compute unprocessed
         unprocessed = [r for r in index_records if r["event_id"] not in existing_ids]
-    
+
         # Sort newest first
         unprocessed.sort(key=lambda r: r["date"], reverse=True)
-    
+
         # ------------------------------------------------------------
         # Existing modes
         # ------------------------------------------------------------
         if mode == "full_index":
             return []
-    
+
         if mode == "single_item":
             event_id = kwargs.get("event_id")
-            rec = next(r for r in index_records if r["event_id"] == event_id)
+            # Compare as str: index/log ids can be int 74264
+            # or str "74264" depending on how they were stored,
+            # and == would miss the match.
+            rec = next(
+                (r for r in index_records
+                 if str(r["event_id"]) == str(event_id)),
+                None,
+            )
+            if rec is None:
+                # Fall back to the log: an event that was already
+                # ingested may no longer be in the index (the
+                # index page only lists recent hearings), but its
+                # log metadata already has every discovery field
+                # apply_update() needs.
+                log = next(
+                    (l for l in self.retrieve_logs()
+                     if str(l["id"]) == str(event_id)),
+                    None,
+                )
+                if log is None:
+                    raise ValueError(
+                        f"Event {event_id} not found in index or log"
+                    )
+                rec = self._discovery({
+                    "event_id": log["id"],
+                    "date": log["metadata"].get("date"),
+                    "title": log["metadata"].get("title"),
+                    "committee": log["metadata"].get("committee"),
+                    "detail_url": log["metadata"].get("detail_url"),
+                    "related_items": log["metadata"].get("related_items", []),
+                })
             return [self._make_task(rec)]
-    
+
         if mode == "incremental":
             return [self._make_task(r) for r in unprocessed[:max_tasks]]
-    
+
         raise ValueError(f"Unknown mode: {mode}")
+
+    @staticmethod
+    def _discovery(record):
+        """Normalize a v2 IndexRecord or a legacy index record
+        to the discovery dict apply_update() expects."""
+        meta = record.get("metadata") or {}
+        event_id = record.get("event_id") or record.get("id")
+        # Normalize "74264" -> 74264: log ids are ints, and an
+        # int/str mismatch would make incremental re-ingest an
+        # already-logged event (and single_item miss it).
+        if isinstance(event_id, str) and event_id.isdigit():
+            event_id = int(event_id)
+        return {
+            "event_id": event_id,
+            "date": record.get("date"),
+            "title": record.get("title"),
+            "committee": record.get("committee") or meta.get("committee"),
+            "detail_url": record.get("detail_url") or record.get("source_url"),
+            "related_items": record.get("related_items") or meta.get("related_items", []),
+        }
 
 
     # ------------------------------------------------------------
     # TASK BUILDER
     # ------------------------------------------------------------
     def _make_task(self, record):
+        # record is a discovery dict (see _discovery).
+        # Task/log id is the Congress event_id (int) — kept
+        # as-is so existing log files stay readable.
         event_id = record["event_id"]
-        event_dir = str(self.base_dir / str(event_id))
         return {
+            "id": event_id,
             "status": "pending",
             "metadata": record
         }
@@ -780,9 +878,32 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
     
         # Normalize
         normalized = self.adapter.normalize(metadata, detail)
-    
+
+        # Log description comes from the normalized summary
+        # ("<committee> hearing on <date>").
+        metadata["description"] = normalized.get("summary", "")
+
+        # Raw transcript first, from the PRISTINE text — never
+        # modified: the copy the working normalized.json is
+        # restored from. Written once; never overwritten, so a
+        # bad migration can never destroy the original text.
+        raw_path = event_dir / "raw_transcript.txt"
+        raw_text = normalized.get("transcript_text")
+        if raw_text is not None and not raw_path.exists():
+            raw_path.write_text(raw_text, encoding="utf-8")
+
+        # Then normalize the WORKING copy, so every consumer —
+        # engine, generators, repair — sees clean text from
+        # birth, and no per-project migration is ever needed
+        # again for new ingests. The normalizer lives in
+        # file_ops.utils, shared by every datasource.
+        if normalized.get("transcript_text"):
+            normalized["transcript_text"] = normalize_transcript_text(
+                normalized["transcript_text"]
+            )
+
         # Save normalized only
-        fs.write_json(event_dir / "normalized.json", jsonable(normalized))
+        self.fs.write_json(event_dir / "normalized.json", jsonable(normalized))
     
         return {
             "id": event_id,
@@ -791,638 +912,3 @@ class DataSourceCongressHouseTranscripts(DataSourceBase):
             "detail_url": detail_url,
             "transcript_url": detail["transcript_url"],
         }
-
-            
-    def ingest_log(self):
-        """
-        Ensure every log entry has the fields required by retrieve_logs():
-            - id
-            - name
-            - text
-            - metadata
-        """
-        if not self._logs:
-            return
-    
-        fixed_logs = []
-        for log in self._logs:
-            # ID is required
-            if "id" not in log:
-                log["id"] = self.context.metadata.get("event_id")
-    
-            # Add missing required fields
-            log.setdefault("name", self.context.metadata.get("title",""))
-            log.setdefault("text", log.get("event", ""))  # fallback
-            log.setdefault("metadata", log.get("metadata",{}))
-
-            url_audio = self.get_repr_audio_from_norm(log["id"])
-
-            log.setdefault("_reprs", {'audio':url_audio})
-    
-            fixed_logs.append(log)
-    
-        fs.upsert_json_records(
-            self.log_path,
-            fixed_logs,
-            key="id"
-        )
-
-
-"""
-PROBABLY NEED TO MAKE THIS INTO A LIBRARY AT SOME POINT
-"""
-
-
-
-import copy, math
-
-from difflib import SequenceMatcher
-from collections import Counter
-
-import re
-import unicodedata
-
-IDEAL_DIALOGUE = {
-    "avg_line_length": 56,
-    "avg_whitespace_ratio": 0.15,
-    "avg_uppercase_ratio": 0.038,
-    "avg_non_alnum_ratio": 0.028,
-}
-
-
-HONORIFICS = {
-    "Mr", "Ms", "Mrs", "Dr",
-    "Rep", "Representative",
-    "Senator",
-    "Secretary",
-    "Administrator",
-    "Chairman",
-    "Mayor",
-    "Senator",
-    "Ambassador",
-    "Reverend",
-    "Governor",
-    "AG",
-    "Chair",
-    "Doctor",
-    "Admiral",
-    "General",
-}
-
-EXCEPTIONS = {
-    "The Chairman",
-    "The Chairwoman",
-    "The Chair",
-}
-
-# Exact-match special speaker triggers
-PREPARED_SPEAKER_STRINGS = {
-    "Prepared Statement",
-    "prepared statement",
-    "opening statement",
-    "Opening Statement",
-    # Add more exact strings here
-}
-
-
-
-
-def split_lines(raw_text: str) -> list[str]:
-    return [line.rstrip() for line in raw_text.splitlines()]
-
-def chunk_blocks(lines: list[str]) -> list[list[str]]:
-    blocks = []
-    current = []
-
-    for line in lines:
-        if line.strip() == "":
-            if current:
-                blocks.append(current)
-                current = []
-        else:
-            current.append(line.strip())
-
-    if current:
-        blocks.append(current)
-
-    return blocks
-
-
-def compute_chunk_features(chunk):
-    """
-    Compute purely structural features for a transcript chunk.
-    No booleans, no regex, no semantic detection.
-    Returns a dictionary of numeric signals.
-    """
-
-    num_lines = len(chunk)
-
-    # total characters
-    total_chars = sum(len(line) for line in chunk)
-    avg_line_length = total_chars / num_lines if num_lines > 0 else 0
-
-    # whitespace ratio (spaces + tabs)
-    whitespace_chars = sum(
-        sum(1 for c in line if c.isspace())
-        for line in chunk
-    )
-    avg_whitespace_ratio = whitespace_chars / total_chars if total_chars > 0 else 0
-
-    # uppercase ratio
-    uppercase_chars = sum(
-        sum(1 for c in line if c.isupper())
-        for line in chunk
-    )
-    alpha_chars = sum(
-        sum(1 for c in line if c.isalpha())
-        for line in chunk
-    )
-    avg_uppercase_ratio = uppercase_chars / alpha_chars if alpha_chars > 0 else 0
-
-    # non-alphanumeric ratio
-    non_alnum_chars = sum(
-        sum(1 for c in line if not c.isalnum() and not c.isspace())
-        for line in chunk
-    )
-    avg_non_alnum_ratio = non_alnum_chars / total_chars if total_chars > 0 else 0
-
-    return {
-        "num_lines": num_lines,
-        "avg_line_length": avg_line_length,
-        "avg_whitespace_ratio": avg_whitespace_ratio,
-        "avg_uppercase_ratio": avg_uppercase_ratio,
-        "avg_non_alnum_ratio": avg_non_alnum_ratio,
-    }
-
-def dialogue_distance(features):
-    """
-    Compute normalized Euclidean distance between a chunk's structural
-    features and the ideal spoken-dialogue feature vector.
-    """
-
-    ratios = []
-
-    for key, ideal_value in IDEAL_DIALOGUE.items():
-        chunk_value = features[key]
-
-        # Normalize feature
-        normalized = chunk_value / ideal_value if ideal_value != 0 else 1.0
-        ratios.append(normalized)
-
-    # Ideal normalized vector is [1,1,1,1]
-    distance = math.sqrt(sum((r - 1.0)**2 for r in ratios))
-    return distance
-
-def get_dialogue_like(features, threshold=2):
-    return dialogue_distance(features) < threshold
-
-
-
-def is_speaker_line(prev_line, line):
-    line = line.strip()
-
-    # --- Prepared Statement Exception (exact match, no lowercase) ---
-    for trigger in PREPARED_SPEAKER_STRINGS:
-        if trigger in line:
-            return True
-
-    # 1. Previous line must end a statement
-    if prev_line:
-        last = prev_line.rstrip()
-        if last and (last[-1].islower() or last[-1].isspace()):
-            return False
-
-    # 2. Must contain a period (speaker name ends at first period)
-    if "." not in line:
-        return False
-
-    before_period, after_period = line.split(".", 1)
-    before_period = before_period.strip()
-    after_period = after_period.strip()
-
-    # Must have spoken text after the name
-    if after_period.strip() == "":
-        return False
-
-    words = before_period.split()
-    if not words:
-        return False
-
-    # 3. Exceptions: "The Chairman", etc.
-    if " ".join(words[:2]) in EXCEPTIONS:
-        return True
-
-    # 4. Honorific + Name
-    honorific = words[0].rstrip(".")
-    if honorific not in HONORIFICS:
-        return False
-
-    # --- KEEP YOUR CHECK, but make it correct ---
-    after_honorific = line[len(words[0])+1:].strip()
-
-    # NEW: ensure the *first* period belongs to the name segment,
-    # not to a full sentence like "Mfume is a very dear friend..."
-    first_period_index = after_honorific.find(".")
-    if first_period_index == -1:
-        return False
-
-    name_segment = after_honorific[:first_period_index].strip()
-    name_tokens = name_segment.split()
-
-    # Must have at least one name token
-    if not name_tokens:
-        return False
-
-    # Reject long sequences (sentences disguised as names)
-    if len(name_tokens) > 4:
-        return False
-
-    # All name tokens must start with uppercase (no "is", "a", "very")
-    for tok in name_tokens:
-        if not tok[0].isupper():
-            return False
-
-    # PROPOSAL: extract name from after_period instead of before_period
-    name_words = after_period.split()
-    if not name_words:
-        return False
-
-    # First name word must start with capital letter
-    if not name_words[0][0].isupper():
-        return False
-    
-    return True
-
-
-def is_reasonable_speaker_name(name: str) -> bool:
-    tokens = name.split()
-    if len(tokens) < 2:
-        return False
-
-    name_tokens = tokens[1:]
-    if len(name_tokens) > 4:
-        return False
-
-    for tok in name_tokens:
-        if not tok[0].isupper():
-            return False
-
-    return True
-
-
-
-
-def extract_speaker(line):
-    line = line.strip()
-
-    # Prepared Statement Exception: speaker is the whole line
-    for trigger in PREPARED_SPEAKER_STRINGS:
-        if trigger in line:
-            return line
-
-    # --- Find honorific exactly as it appears in the line ---
-    words = line.split()
-    if not words:
-        return line.split(".", 1)[0]
-
-    honorific_token = words[0]  # keep punctuation exactly as-is
-    honorific = honorific_token.rstrip(".")
-    if honorific not in HONORIFICS:
-        return line.split(".", 1)[0]
-
-    # --- Substring AFTER the honorific token (preserve original punctuation) ---
-    remainder = line[len(honorific_token):].strip()
-
-    # --- Name is everything up to the next period ---
-    parts = remainder.split(".", 1)
-    name = parts[0].strip()
-
-    # --- Return everything before name INCLUDING name, exactly as in the line ---
-    return f"{honorific_token} {name}"
-
-
-def segment_speakers(s3):
-    speaker_turns = []
-    current_speaker = None
-    current_lines = []
-    prev_line = ""
-
-    for chunk in s3:
-        for line in chunk:
-            stripped = line.strip()
-
-            if is_speaker_line(prev_line, stripped):
-                candidate = extract_speaker(stripped)
-
-                if not is_reasonable_speaker_name(candidate):
-                    if current_speaker is not None:
-                        current_lines.append(stripped)
-                    prev_line = stripped
-                    continue
-
-                if current_speaker is not None:
-                    speaker_turns.append({
-                        "speaker": current_speaker,
-                        "lines": current_lines
-                    })
-
-                current_speaker = candidate
-
-                # Use the extracted speaker string to cut off the name
-                if stripped.startswith(current_speaker):
-                    remainder = stripped[len(current_speaker):].lstrip(" .")
-                else:
-                    # Fallback: if something is off, use period split
-                    if "." in stripped:
-                        remainder = stripped.split(".", 1)[1].strip()
-                    else:
-                        remainder = ""
-
-                current_lines = [remainder] if remainder else []
-
-            else:
-                if current_speaker is not None:
-                    current_lines.append(stripped)
-
-            prev_line = stripped
-
-    if current_speaker is not None:
-        speaker_turns.append({
-            "speaker": current_speaker,
-            "lines": current_lines
-        })
-
-    return speaker_turns
-
-
-
-def gen_transcript_segments(transcript_text:str):
-    
-    s1 = split_lines(transcript_text)
-    s2 = chunk_blocks(s1)
-    
-    chunk_features_map = {}
-    dialogue_start_index = None
-    
-    for i, chunk in enumerate(s2):
-        features = compute_chunk_features(chunk)
-        distance = dialogue_distance(features)
-        is_dialogue_like = get_dialogue_like(features)
-    
-        chunk_features_map[i] = {
-            "features": features,
-            "distance": distance,
-            "is_dialogue_like": is_dialogue_like,
-        }
-    
-        if is_dialogue_like and features["num_lines"] > 5:
-            dialogue_start_index = i
-            break
-    
-    s3 = copy.deepcopy(s2[dialogue_start_index:])
-    transcript_segments = segment_speakers(s3)
-
-    return(transcript_segments)
-
-
-def normalize(t):
-    return re.sub(r'[^a-z0-9 ]+', '', t.lower()).strip()
-
-def uncommon_tokens(text, freq_dict, rarity_threshold=0.15):
-    tokens = normalize(text).split()
-    return [t for t in tokens if freq_dict.get(t, 0) <= rarity_threshold]
-
-def build_frequency(segments):
-    counter = Counter()
-    for seg in segments:
-        for line in seg["lines"]:
-            for tok in normalize(line).split():
-                counter[tok] += 1
-    total = sum(counter.values()) or 1
-    return {k: v/total for k, v in counter.items()}
-
-def best_guess_segment_for_quote(
-    quote,
-    segments,
-    strong_threshold=0.60,
-    weak_threshold=0.30
-):
-    quote_clean = normalize(quote)
-    freq_dict = build_frequency(segments)
-
-    # ---------------------------------------------------------
-    # Build segment-level candidates (JOINED LINES)
-    # ---------------------------------------------------------
-    seg_candidates = []  # (seg_idx, joined_text, ratio)
-
-    for seg_idx, seg in enumerate(segments):
-        joined = " ".join(seg["lines"]).strip()
-        joined_norm = normalize(joined)
-
-        if not joined_norm:
-            continue
-
-        ratio = SequenceMatcher(None, joined_norm, quote_clean).ratio()
-        seg_candidates.append((seg_idx, joined_norm, ratio))
-
-    if not seg_candidates:
-        return {
-            "segment_index": None,
-            "confidence": "no-content",
-            "score": 0.0,
-            "segment": None
-        }
-
-    # ---------------------------------------------------------
-    # Tier 1: Strong match (ONLY similarity)
-    # ---------------------------------------------------------
-    strong = [c for c in seg_candidates if c[2] >= strong_threshold]
-
-    if strong:
-        strong.sort(key=lambda x: x[2], reverse=True)
-        seg_idx, text, score = strong[0]
-        return {
-            "segment_index": seg_idx,
-            "confidence": "strong",
-            "score": score,
-            "segment": segments[seg_idx]
-        }
-
-    # ---------------------------------------------------------
-    # Tier 2: Rare-anchor match
-    # ---------------------------------------------------------
-    rare_tokens = uncommon_tokens(quote, freq_dict)
-    rare_candidates = []
-
-    for seg_idx, text, ratio in seg_candidates:
-        tokens = text.split()
-        rare_overlap = set(tokens) & set(rare_tokens)
-        substantive_overlap = [
-            w for w in tokens
-            if len(w) > 5 and w in quote_clean.split() and w != w.upper()
-        ]
-
-        if rare_overlap and substantive_overlap:
-            acronym_boost = sum(1 for w in rare_overlap if w.isupper())
-            hyphen_boost = sum(1 for w in rare_overlap if "-" in w)
-            score = 0.8 * ratio + 0.3 * (len(rare_overlap) +
-                                         2*acronym_boost +
-                                         2*hyphen_boost)
-            rare_candidates.append(
-                (seg_idx, text, score, rare_overlap, substantive_overlap)
-            )
-
-    if rare_candidates:
-        rare_candidates.sort(key=lambda x: x[2], reverse=True)
-        seg_idx, text, score, ro, so = rare_candidates[0]
-        return {
-            "segment_index": seg_idx,
-            "confidence": "rare-anchor",
-            "score": score,
-            "rare_overlap": list(ro),
-            "substantive_overlap": list(so),
-            "segment": segments[seg_idx]
-        }
-
-    # ---------------------------------------------------------
-    # Tier 3: Weak similarity
-    # ---------------------------------------------------------
-    seg_candidates.sort(key=lambda x: (x[2], len(x[1].split())), reverse=True)
-    seg_idx, text, score = seg_candidates[0]
-
-    if score >= weak_threshold:
-        return {
-            "segment_index": seg_idx,
-            "confidence": "weak",
-            "score": score,
-            "segment": segments[seg_idx]
-        }
-
-    # ---------------------------------------------------------
-    # Tier 4: Very weak fallback (ALWAYS RETURNS)
-    # ---------------------------------------------------------
-    return {
-        "segment_index": seg_idx,
-        "confidence": "very-weak",
-        "score": score,
-        "segment": segments[seg_idx]
-    }
-
-def get_event_transcript_segmented(event_id, ds_transcripts):
-
-    e_info = ds_transcripts.get_hearing_info(
-        str(event_id)
-    )
-    
-    event_transcript_segmented = gen_transcript_segments(
-        e_info['transcript_text']
-    )
-
-    return(event_transcript_segmented)
-
-
-def normalize_text(s: str) -> str:
-    # Unicode normalize
-    s = unicodedata.normalize("NFKC", s)
-
-    # Replace common weird characters
-    replacements = {
-        "“": '"', "”": '"',
-        "‘": "'", "’": "'",
-        "`": "'",
-        "—": "-", "–": "-",
-        "\u00A0": " ",   # non-breaking space
-    }
-    for bad, good in replacements.items():
-        s = s.replace(bad, good)
-
-    # Collapse repeated quotes/apostrophes
-    # Handles '', "" , '''', “””, etc.
-    s = re.sub(r"['\"]{2,}", lambda m: m.group(0)[0], s)
-
-    # Collapse whitespace
-    s = re.sub(r"\s+", " ", s).strip()
-
-    return s
-
-def get_transcript_segment(
-    seed_quote,
-    event_id,
-    ds_transcripts,
-    min_words=40
-):
-    """
-    Find the best segment for the quote, then expand backward/forward
-    until the combined text has at least `min_words`.
-    Normalize text while constructing the segment.
-    """
-    
-    event_transcript_segmented = get_event_transcript_segmented(
-        event_id, 
-        ds_transcripts
-    )
-
-    # ---------------------------------------------------------
-    # Locate the best segment
-    # ---------------------------------------------------------
-    segment_loc = best_guess_segment_for_quote(
-        seed_quote, 
-        event_transcript_segmented,
-        strong_threshold=0.60,
-        weak_threshold=0.30
-    )
-    
-    segment_num = segment_loc['segment_index']
-
-    # ---------------------------------------------------------
-    # Start with a small slice around the segment
-    # ---------------------------------------------------------
-    start = max(segment_num - 1, 0)
-    end   = min(segment_num + 1, len(event_transcript_segmented))
-
-    # ---------------------------------------------------------
-    # Helper to compute word count of the slice
-    # ---------------------------------------------------------
-    def slice_word_count(s, e):
-        total = 0
-        for item in event_transcript_segmented[s:e]:
-            raw = " ".join(item["lines"])
-            clean = normalize_text(raw)
-            total += len(clean.split())
-        return total
-
-    # ---------------------------------------------------------
-    # Expand until we reach min_words
-    # ---------------------------------------------------------
-    while slice_word_count(start, end) < min_words:
-
-        expanded = False
-
-        # expand backward
-        if start > 0:
-            start -= 1
-            expanded = True
-
-        # expand forward
-        if end < len(event_transcript_segmented):
-            end += 1
-            expanded = True
-
-        if not expanded:
-            break
-
-    # ---------------------------------------------------------
-    # Build final slice with normalized "content"
-    # ---------------------------------------------------------
-    transcript_slice_result = []
-
-    for item in event_transcript_segmented[start:end]:
-        raw_text = " ".join(item["lines"])
-        clean_text = normalize_text(raw_text)
-
-        new_item = {k: v for k, v in item.items() if k != "lines"}
-        new_item["content"] = clean_text
-
-        transcript_slice_result.append(new_item)
-
-    return transcript_slice_result

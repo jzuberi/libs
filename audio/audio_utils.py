@@ -4,15 +4,14 @@
 # ============================================================
 import os
 import re
-import sys
 import math
 import time
 import json
 import subprocess
+import gc
 from pathlib import Path
 from collections import Counter
-from typing import List, Set, Tuple, Dict, Any
-from difflib import SequenceMatcher
+from typing import Tuple
 import pandas as pd
 
 from semanticsubgraph import normalized_levenshtein
@@ -37,18 +36,8 @@ import mlx_whisper
 # ============================================================
 # Fuzzy Matching
 # ============================================================
-from rapidfuzz import process, fuzz
-
-# ============================================================
-# Video Editing
-# ============================================================
-from moviepy.editor import (
-    AudioFileClip,
-    ImageClip,
-    ColorClip,
-    CompositeVideoClip,
-    concatenate_videoclips,
-)
+from rapidfuzz import fuzz
+from pydub.utils import mediainfo
 
 # ============================================================
 # Demucs (Offline Loader)
@@ -57,88 +46,18 @@ from demucs.apply import apply_model
 from demucs.htdemucs import HTDemucs
 from safetensors.torch import load_file as safetensor_load
 
-from pathlib import Path
-import json
-import pandas as pd
-import unicodedata
-import re
+# Shared text algorithms (single source in custom_algos); audio_utils keeps
+# only the audio-specific wrappers around them.
+from custom_algos.text import (
+    align_token_span,
+    closest_candidate,
+    fuzzy_hook_match,
+    normalize,
+    qual_fuzzy_match,
+    token_similarity,
+    tokenize,
+)
 
-
-
-import subprocess, os, gc, time
-from pydub.utils import mediainfo
-
-
-def get_or_run_transcription(
-        audio_path, 
-        fpath_transcribed, 
-        fs, 
-        overwrite=False
-    ):
-
-    """
-    Deterministic transcription wrapper:
-    - Coerces paths to Path objects.
-    - If JSON exists, return it.
-    - Otherwise run Whisper on chunks and write JSON.
-    """
-
-    # Coerce to Path if needed
-    audio_path = Path(audio_path)
-    fpath_transcribed = Path(fpath_transcribed)
-
-    if(overwrite is False):
-        
-        # If transcription already exists, skip Whisper
-        if fpath_transcribed.exists():
-            return fpath_transcribed
-
-    # Ensure directory exists
-    fpath_transcribed.parent.mkdir(parents=True, exist_ok=True)
-
-    # Run Whisper on chunks
-    merged_segments = run_whisper_on_chunks(audio_path)
-
-    # Write JSON
-    fs.write_json(fpath_transcribed, merged_segments)
-
-    return fpath_transcribed
-
-def fuzzy_hook_match(hook_text: str, full_text: str, min_ratio: float = 0.8) -> bool:
-    
-
-    # -----------------------------
-    # Subfunction: normalization
-    # -----------------------------
-    def norm(s: str) -> str:
-        s = s.lower()
-        s = unicodedata.normalize("NFKD", s)
-        s = s.encode("ascii", "ignore").decode("ascii")
-        return re.sub(r"[^a-z0-9]+", " ", s).strip()
-
-    # -----------------------------
-    # Subfunction: token overlap
-    # -----------------------------
-    def token_overlap(h: str, f: str) -> bool:
-        h_tokens = set(norm(h).split())
-        f_tokens = set(norm(f).split())
-        if not h_tokens:
-            return False
-        return len(h_tokens & f_tokens) / len(h_tokens) >= min_ratio
-
-    # -----------------------------
-    # Fast path: normalized substring
-    # -----------------------------
-    h_norm = norm(hook_text)
-    f_norm = norm(full_text)
-
-    if h_norm in f_norm:
-        return True
-
-    # -----------------------------
-    # Cheap fallback: token overlap
-    # -----------------------------
-    return token_overlap(hook_text, full_text)
 
 def get_full_clip_info(
     fpath_audio_cache,
@@ -331,6 +250,7 @@ def build_clip_dataframe(
                 for hook in matches:
 
                     rows.append({
+                        'thread_id':hook['thread_id'],
                         **base_row,
                         **{
                             f"full_{k}": v
@@ -616,81 +536,34 @@ def anchor_alignment(words, anchor_text, gap_penalty=-0.3, mismatch_penalty=-0.5
     Dynamic programming alignment of anchor_text to transcript words.
     Allows gaps, missing words, insertions, deletions, paraphrasing.
 
+    Thin wrapper over ``custom_algos.text.align_token_span``: the DP lives
+    there now, this only normalizes tokens and converts indices to ms.
+
+    ``mismatch_penalty`` is accepted for interface compatibility and ignored,
+    as it always was (the DP grades token similarity, it has no mismatch case).
+
     Returns:
         (start_ms, end_ms, best_score, (start_idx, end_idx))
     """
-    
+
     def normalize_token(t):
         return re.sub(r'[^a-z0-9]', '', t.lower())
-    
-    def token_similarity(a, b):
-        """Fuzzy similarity between two tokens."""
-        return SequenceMatcher(None, a, b).ratio()
 
     # Normalize anchor tokens
     anchor_tokens = [normalize_token(t) for t in anchor_text.split()]
-    A = len(anchor_tokens)
 
     # Normalize transcript tokens
     transcript_tokens = [normalize_token(w["text"]) for w in words]
-    T = len(transcript_tokens)
 
-    # DP matrix: score[i][j] = best alignment score ending at anchor i, transcript j
-    score = [[0.0] * (T + 1) for _ in range(A + 1)]
-    back = [[None] * (T + 1) for _ in range(A + 1)]
+    best_score, start_idx, end_idx = align_token_span(
+        anchor_tokens, transcript_tokens, gap_penalty=gap_penalty
+    )
 
-    best_score = float("-inf")
-    best_pos = (None, None)
-
-    for i in range(1, A + 1):
-        for j in range(1, T + 1):
-
-            sim = token_similarity(anchor_tokens[i-1], transcript_tokens[j-1])
-
-            # Match / substitution
-            match_score = score[i-1][j-1] + sim
-
-            # Gap in anchor (transcript has extra word)
-            gap_in_anchor = score[i][j-1] + gap_penalty
-
-            # Gap in transcript (anchor has extra word)
-            gap_in_transcript = score[i-1][j] + gap_penalty
-
-            # Choose best
-            best = max(match_score, gap_in_anchor, gap_in_transcript)
-
-            score[i][j] = best
-
-            if best == match_score:
-                back[i][j] = (i-1, j-1)
-            elif best == gap_in_anchor:
-                back[i][j] = (i, j-1)
-            else:
-                back[i][j] = (i-1, j)
-
-            # Track best endpoint
-            if best > best_score:
-                best_score = best
-                best_pos = (i, j)
-
-    # Backtrack to find transcript span
-    i, j = best_pos
-    used_transcript_indices = []
-
-    while i > 0 and j > 0:
-        pi, pj = back[i][j]
-        if pj != j:  # transcript index used
-            used_transcript_indices.append(j-1)
-        i, j = pi, pj
-
-    if not used_transcript_indices:
+    if start_idx is None or end_idx is None:
         return None, None, best_score, None
 
-    start_idx = min(used_transcript_indices)
-    end_idx   = max(used_transcript_indices)
-
     start_ms = int(words[start_idx]["start"] * 1000)
-    end_ms   = int(words[end_idx]["end"] * 1000)
+    end_ms = int(words[end_idx]["end"] * 1000)
 
     return start_ms, end_ms, best_score, (start_idx, end_idx)
 
@@ -779,60 +652,60 @@ def find_string_timestamps(words, target_string, min_score=70, max_duration_per_
     Find most likely start and end timestamps for target_string in transcript words.
     Uses fuzzy matching on variable-length windows.
     """
-    
+
     def normalize(text):
         return re.sub(r"[^\w\s]", "", text.lower())
-    
+
     target_norm = normalize(target_string)
+
+    # Precompute normalized word texts and timestamps once. The loop
+    # below used to re-join and re-normalize the same words inside
+    # every window — for an n-word transcript that is O(n^2) windows
+    # each redoing O(window) work. Normalizing is per-character
+    # (lowercase + strip punctuation, spaces preserved), so joining
+    # the pre-normalized words gives exactly the same string as
+    # normalizing the joined raw text.
+    norm_words = [normalize(w["text"]) for w in words]
+    starts = [w["start"] for w in words]
+    ends = [w["end"] for w in words]
+    n = len(words)
+
     best_match = None
-    
+
     # Try all possible subsequences
-    for i in range(len(words)):
-        for j in range(i+1, len(words)+1):
-            window = words[i:j]
-            window_text = " ".join([w['text'] for w in window])
-            window_norm = normalize(window_text)
-            
+    for i in range(n):
+        # Build the window text incrementally as j grows: each step
+        # appends one word instead of re-joining the whole window
+        # from scratch.
+        window_norm = norm_words[i]
+        for j in range(i + 1, n + 1):
+            if j > i + 1:
+                window_norm = window_norm + " " + norm_words[j - 1]
+
             score = fuzz.ratio(target_norm, window_norm)
             if score >= min_score:
-                start = window[0]['start']
-                end = window[-1]['end']
+                start = starts[i]
+                end = ends[j - 1]
                 duration_ms = (end - start) * 1000
-                n_words = len(window)
-                
+                n_words = j - i
+
                 # Guardrail: duration per word
                 if duration_ms <= n_words * max_duration_per_word:
-                    if best_match is None or score > best_match['score']:
+                    if best_match is None or score > best_match["score"]:
+                        # Raw joined text is only needed for the
+                        # winning window, so build it here, not on
+                        # every candidate.
                         best_match = {
-                            'start': start,
-                            'end': end,
-                            'score': score,
-                            'text': window_text
+                            "start": start,
+                            "end": end,
+                            "score": score,
+                            "text": " ".join(w["text"] for w in words[i:j]),
                         }
-    
+
     if best_match:
-        return best_match['start'], best_match['end'], best_match['text']
+        return best_match["start"], best_match["end"], best_match["text"]
     else:
         return None, None, None
-
-
-def qual_fuzzy_match(str1: str, str2: str, threshold: float = 0.7):
-    
-    def normalize(text: str) -> str:
-        """
-        Remove spaces and special characters, keep only alphanumerics.
-        Lowercase for consistency.
-        """
-        return re.sub(r'[^a-z0-9]', '', text.lower())
-    """
-    Compare two strings ignoring spaces and special characters.
-    Returns (match_decision, similarity_score).
-    """
-    s1 = normalize(str1)
-    s2 = normalize(str2)
-    score = SequenceMatcher(None, s1, s2).ratio()
-    
-    return (score >= threshold, score)
 
 
 def evaluate_alignment(candidate: str, target: str,
@@ -1202,136 +1075,102 @@ def best_guess_time_for_context(
     text_col="text",
     start_col="start",
     end_col="end",
-    threshold=0.6,
-    weak_threshold=0.3,
-    allow_gap=1,
-    min_words_start=12,
-    min_words_floor=6,
-    min_chars=15
 ):
+    """Locate a context string in a timed transcript by token-stream alignment.
+
+    The transcript rows may be word-level (one word per row, as the
+    SCOTUS whisper.json stores them) or segment-level (a sentence or
+    more per row). The old tiered guesser scored whole ROWS against
+    the whole context, which breaks on word-level rows: a one-word
+    row can never clear the length gate or the similarity threshold,
+    so the guess collapsed to a single rare-word lottery and landed
+    far from the passage. This version flattens the rows into one
+    token stream (keeping each token's row) and places the whole
+    context against it with ``custom_algos.text.align_token_span``
+    — the same DP alignment repair uses to place a dialogue in a
+    transcript. The returned span's timestamps come from the rows
+    its first and last tokens land in.
+
+    Returns a dict with the context, the span's start/end in seconds,
+    the DataFrame index labels spanned, a per-token alignment score,
+    and a confidence label ("strong" / "weak" / "very weak"). The
+    confidence is informational — the caller uses start/end whatever
+    it is, and the downstream active check is what flags a bad clip.
+    Returns None when the context has no placement at all; the caller
+    raises loud on None. Raises ValueError on an empty context or an
+    empty transcript.
     """
-    Align a context string against a transcript DataFrame with [text, start, end].
-    Tiered system:
-      - Strong match (threshold + contiguity)
-      - Rare-anchor match (distinctive tokens + substantive overlap)
-      - Weak similarity match
-      - Very weak fallback
-    """
-    context_clean = clean_text_preserve_phrases(context)
-    context_words = len(context_clean.split())
-    freq_dict = build_frequency(transcript_df, text_col)
+    def _norm_token(t):
+        return re.sub(r"[^a-z0-9]", "", t.lower())
 
-    matched_rows = []
-    min_words = min_words_start
+    def _as_float(v):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return None if math.isnan(f) else f
 
-    # Tier 1: Strong match
-    while not matched_rows and min_words >= min_words_floor:
-        for idx, row in transcript_df.iterrows():
-            row_text = clean_text_preserve_phrases(str(row[text_col]))
-            row_words = count_non_filler_words(row_text)
-            row_chars = len(row_text)
+    anchor_tokens = [_norm_token(t) for t in str(context).split()]
+    anchor_tokens = [t for t in anchor_tokens if t]
+    if not anchor_tokens:
+        raise ValueError(
+            "best_guess_time_for_context: empty context — nothing to align"
+        )
 
-            if row_words < min_words or row_chars < min_chars:
-                continue
+    # Flat token stream over the rows, in order, with each token's row.
+    stream_tokens = []
+    token_row = []
+    row_starts = []
+    row_ends = []
+    for pos, (_, row) in enumerate(transcript_df.iterrows()):
+        txt = row[text_col]
+        if txt is None or (isinstance(txt, float) and math.isnan(txt)):
+            row_starts.append(None)
+            row_ends.append(None)
+            continue
+        row_starts.append(_as_float(row[start_col]))
+        row_ends.append(_as_float(row[end_col]))
+        for t in str(txt).split():
+            nt = _norm_token(t)
+            if nt:
+                stream_tokens.append(nt)
+                token_row.append(pos)
+    if not stream_tokens:
+        raise ValueError(
+            "best_guess_time_for_context: empty transcript — nothing to align against"
+        )
 
-            ratio = SequenceMatcher(None, row_text, context_clean).ratio()
-            is_match = (ratio >= threshold) or (row_text in context_clean)
+    score, s, e = align_token_span(
+        anchor_tokens, stream_tokens, gap_penalty=-0.3
+    )
+    if s is None or e is None:
+        return None
 
-            if is_match:
-                matched_rows.append((idx, row[start_col], row[end_col], ratio))
-
-        if not matched_rows:
-            min_words -= 2
-
-    if matched_rows:
-        matched_rows.sort(key=lambda x: x[0])
-        contiguous_block = [matched_rows[0]]
-        for r in matched_rows[1:]:
-            if r[0] - contiguous_block[-1][0] <= allow_gap:
-                contiguous_block.append(r)
-            else:
-                break
-        start_time = min(r[1] for r in contiguous_block)
-        end_time = max(r[2] for r in contiguous_block)
-        indices = [r[0] for r in contiguous_block]
-        return {
-            "context": context,
-            "start": start_time,
-            "end": end_time,
-            "matched_indices": indices,
-            "final_min_words": min_words,
-            "fallback": False,
-            "confidence": "strong"
-        }
-
-    # Tier 2: Rare-anchor match
-    rare_tokens = uncommon_tokens(context, freq_dict)
-    rare_candidates = []
-    
-    for idx, row in transcript_df.iterrows():
-        row_text = clean_text_preserve_phrases(str(row[text_col]))
-        ratio = SequenceMatcher(None, row_text, context_clean).ratio()
-        words = row_text.split()
-        rare_overlap = set(words) & set(rare_tokens)
-        substantive_overlap = [w for w in words if len(w) > 5 and w in context_clean.split() and w != w.upper()]
-        if rare_overlap and substantive_overlap:
-            # Weighted scoring: similarity + boosted rare anchors
-            acronym_boost = sum(1 for w in rare_overlap if w.isupper())
-            hyphen_boost = sum(1 for w in rare_overlap if "-" in w)
-            score = 0.8 * ratio + 0.3 * (len(rare_overlap) + 2*acronym_boost + 2*hyphen_boost)
-            rare_candidates.append((
-                idx, score, row[start_col], row[end_col], rare_overlap, substantive_overlap
-            ))
-            
-    if rare_candidates:
-        rare_candidates.sort(key=lambda x: x[1], reverse=True)
-        best = rare_candidates[0]
-        return {
-            "context": context,
-            "start": best[2],
-            "end": best[3],
-            "matched_indices": [best[0]],
-            "fallback": True,
-            "confidence": "rare-anchor",
-            "score": best[1],
-            "rare_overlap": list(best[4]),
-            "substantive_overlap": list(best[5])
-        }
-
-    # Tier 3: Weak similarity match
-    candidates = []
-    for idx, row in transcript_df.iterrows():
-        row_text = clean_text_preserve_phrases(str(row[text_col]))
-        ratio = SequenceMatcher(None, row_text, context_clean).ratio()
-        non_filler = count_non_filler_words(row_text)
-        candidates.append((idx, ratio, non_filler, row[start_col], row[end_col]))
-    candidates.sort(key=lambda x: (x[1], x[2]), reverse=True)
-    best_idx, best_score, best_non_filler, start, end = candidates[0]
-
-    if best_score >= weak_threshold and best_non_filler >= 3:
-        return {
-            "context": context,
-            "start": start,
-            "end": end,
-            "matched_indices": [best_idx],
-            "fallback": True,
-            "confidence": "weak",
-            "score": best_score,
-            "non_filler_words": best_non_filler
-        }
-
-    # Tier 4: Very weak match
+    first_row = token_row[s]
+    last_row = token_row[e]
+    starts = [row_starts[p] for p in range(first_row, last_row + 1)
+              if row_starts[p] is not None]
+    ends = [row_ends[p] for p in range(first_row, last_row + 1)
+            if row_ends[p] is not None]
+    start_time = min(starts)
+    end_time = max(ends)
+    per_token = score / len(anchor_tokens)
+    if per_token >= 0.8:
+        confidence = "strong"
+    elif per_token >= 0.5:
+        confidence = "weak"
+    else:
+        confidence = "very weak"
     return {
         "context": context,
-        "start": start,
-        "end": end,
-        "matched_indices": [best_idx],
-        "fallback": True,
-        "confidence": "very weak",
-        "score": best_score,
-        "non_filler_words": best_non_filler
+        "start": start_time,
+        "end": end_time,
+        "matched_indices": list(transcript_df.index[first_row:last_row + 1]),
+        "fallback": confidence != "strong",
+        "confidence": confidence,
+        "score": score,
+        "per_token_score": per_token,
     }
-
 
 def export_clip(final_clip, output_path):
     output_path = Path(output_path)
@@ -1345,42 +1184,22 @@ def add_suffix(path, suffix):
     return path.with_name(f"{path.stem}_{suffix}{path.suffix}")
 
 
-def normalize(text):
-    """Lowercase, strip punctuation, collapse whitespace."""
-    text = text.lower()
-    text = re.sub(r'[^a-z0-9\s]', '', text)
-    return re.sub(r'\s+', ' ', text).strip()
-
-def tokenize(text):
-    """Normalize and split into tokens."""
-    return normalize(text).split()
-
-def token_similarity(tokens_a, tokens_b):
-    """Token-level fuzzy similarity."""
-    return SequenceMatcher(None, tokens_a, tokens_b).ratio()
-
-def closest_candidate(reference, candidates: dict):
+def normalize_transcript_records(transcript_json):
     """
-    Given a reference string and a dict of {name: candidate_string},
-    return the key whose candidate is closest to the reference.
+    Return the timed records list from a transcript JSON.
+
+    A transcript JSON is normally a bare list of {text, start, end}
+    records, but some writers wrap the records in a dict envelope
+    (e.g. whisper.json: {"records": [...], ...}). If the value is
+    not already a list/tuple, look inside the dict for the records
+    under the "records" key. A list/tuple passes through unchanged,
+    and a dict with no "records" key is returned unchanged, so the
+    caller's validation still fails loudly on a genuinely malformed
+    value.
     """
-
-    ref_tokens = tokenize(reference)
-
-    best_key = None
-    best_score = -1
-    all_scores = {}
-
-    for name, cand in candidates.items():
-        cand_tokens = tokenize(cand)
-        score = token_similarity(ref_tokens, cand_tokens)
-        all_scores[name] = score
-
-        if score > best_score:
-            best_score = score
-            best_key = name
-
-    return best_key, best_score, all_scores
+    if isinstance(transcript_json, dict):
+        return transcript_json.get("records", transcript_json)
+    return transcript_json
 
 
 
@@ -1394,157 +1213,190 @@ def extract_quote_clip(audio_path, quote_info, transcript_json, verbose=False):
     - Alignment logic identical to original (including fuzzy comparison)
     """
 
-    audio_path = Path(audio_path)
-
-    # --- Validate quote_info ---
-    if not isinstance(quote_info, dict):
-        raise ValueError("quote_info must be a dict containing 'text' and 'name'.")
-    quote = quote_info.get("text")
-    quote_name = quote_info.get("name")
-    if not quote or not quote_name:
-        raise ValueError("quote_info must contain non-empty 'text' and 'name'.")
-
-    # --- Validate transcript ---
-    if not transcript_json or not isinstance(transcript_json, (list, tuple)):
-        raise ValueError("Transcript JSON is empty or malformed.")
-    dft = pd.DataFrame(transcript_json)
-    required_cols = {"text", "start", "end"}
-    if not required_cols.issubset(dft.columns):
-        raise ValueError(f"Transcript missing required columns: {required_cols}")
-
-    # --- Estimate quote location ---
-    dialogue_time_response = best_guess_time_for_context(quote, dft)
-    if not dialogue_time_response:
-        raise RuntimeError("Could not locate quote context in transcript.")
-
-    start_sec = dialogue_time_response["start"]
-    end_sec   = dialogue_time_response["end"]
-
-    # --- Build window ---
-    seconds_pre = 30
-    seconds_post = 30
-    start_sec = max(0, start_sec - seconds_pre)
-    end_sec   = end_sec + seconds_post
-
-    start_ms = int(start_sec * 1000)
-    end_ms   = int(end_sec * 1000)
-
-    # --- Extended window ---
-    clip_len = end_ms - start_ms
-    extend_amt = int(clip_len * 2)
-    ext_start = max(0, start_ms - extend_amt)
-    ext_end   = end_ms + extend_amt
-
-    # --- Load full audio ---
-    audio_full = AudioSegment.from_mp3(audio_path)
-    audio_duration = len(audio_full)
-
-    ext_start = max(0, min(ext_start, audio_duration - 1))
-    ext_end   = max(ext_start + 1, min(ext_end, audio_duration))
-
-    if verbose:
-        print(f"Extended window (ms): {ext_start} → {ext_end}")
-
-    # --- Extract extended clip ---
-    extended_clip = audio_full[ext_start:ext_end]
-
-    # --- Temp dir + export extended clip to file ---
-    temp_dir = audio_path.parent / "_temp"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-
-    extended_path = temp_dir / f"extended_{ext_start}_{ext_end}.wav"
-    extended_clip.export(extended_path, format="wav")
-
-    # --- Run Whisper ---
-    clip_words = run_whisper_on_chunks(
-        extended_path,
-        sleep_duration=5,
-        word_timestamps=True
-    )
-    if not clip_words:
-        raise RuntimeError("Whisper returned no word-level timestamps.")
-
-    # --- Adjust timestamps ---
-    clip_words_secs = []
-    for c in clip_words:
-        if "start" in c and "end" in c:
-            clip_words_secs.append({
-                "text": c.get("text", ""),
-                "start": c["start"] + ext_start / 1000,
-                "end":   c["end"]   + ext_start / 1000,
-            })
-
-    if not clip_words_secs:
-        raise RuntimeError("Whisper produced no usable word timestamps.")
-
-    # --- Alignment method 1 ---
+    # Large intermediates, freed in the finally below so memory
+    # does not grow across repeated calls (MLX / numpy hold
+    # C-level buffers that gc.collect() alone cannot reclaim).
+    audio_full = None
+    extended_clip = None
+    dft = None
+    clip_words = None
+    clip_words_secs = None
     try:
-        aligned_start0, aligned_end0, _ = iterative_alignment(
-            clip_words_secs,
-            quote,
-            start_ms,
-            end_ms,
-            min_ratio=0.95,
-            max_ratio=1.05,
-            max_iters=20,
-            verbose=False
+
+        audio_path = Path(audio_path)
+
+        # --- Validate quote_info ---
+        if not isinstance(quote_info, dict):
+            raise ValueError("quote_info must be a dict containing 'text' and 'name'.")
+        quote = quote_info.get("text")
+        quote_name = quote_info.get("name")
+        if not quote or not quote_name:
+            raise ValueError("quote_info must contain non-empty 'text' and 'name'.")
+
+        # --- Validate transcript ---
+        # A transcript JSON is normally a bare list of {text, start, end}
+        # records, but some writers wrap them in a dict envelope
+        # (whisper.json: {"records": [...]}); normalize first so the
+        # check below sees the records list.
+        transcript_json = normalize_transcript_records(transcript_json)
+        if not transcript_json or not isinstance(transcript_json, (list, tuple)):
+            raise ValueError("Transcript JSON is empty or malformed.")
+        dft = pd.DataFrame(transcript_json)
+        required_cols = {"text", "start", "end"}
+        if not required_cols.issubset(dft.columns):
+            raise ValueError(f"Transcript missing required columns: {required_cols}")
+
+        # --- Estimate quote location ---
+        dialogue_time_response = best_guess_time_for_context(quote, dft)
+        if not dialogue_time_response:
+            raise RuntimeError("Could not locate quote context in transcript.")
+
+        start_sec = dialogue_time_response["start"]
+        end_sec   = dialogue_time_response["end"]
+
+        # --- Build window ---
+        seconds_pre = 30
+        seconds_post = 30
+        start_sec = max(0, start_sec - seconds_pre)
+        end_sec   = end_sec + seconds_post
+
+        start_ms = int(start_sec * 1000)
+        end_ms   = int(end_sec * 1000)
+
+        # --- Extended window ---
+        clip_len = end_ms - start_ms
+        extend_amt = int(clip_len * 2)
+        ext_start = max(0, start_ms - extend_amt)
+        ext_end   = end_ms + extend_amt
+
+        # --- Load full audio ---
+        audio_full = AudioSegment.from_mp3(audio_path)
+        audio_duration = len(audio_full)
+
+        ext_start = max(0, min(ext_start, audio_duration - 1))
+        ext_end   = max(ext_start + 1, min(ext_end, audio_duration))
+
+        if verbose:
+            print(f"Extended window (ms): {ext_start} → {ext_end}")
+
+        # --- Extract extended clip ---
+        extended_clip = audio_full[ext_start:ext_end]
+
+        # --- Temp dir + export extended clip to file ---
+        temp_dir = audio_path.parent / "_temp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+
+        extended_path = temp_dir / f"extended_{ext_start}_{ext_end}.wav"
+        extended_clip.export(extended_path, format="wav")
+
+        # --- Run Whisper ---
+        clip_words = run_whisper_on_chunks(
+            extended_path,
+            sleep_duration=5,
+            word_timestamps=True
         )
-    except Exception:
-        aligned_start0 = aligned_end0 = None
+        if not clip_words:
+            raise RuntimeError("Whisper returned no word-level timestamps.")
 
-    aligned_quote0 = ""
-    if aligned_start0 is not None and aligned_end0 is not None:
-        aligned_quote0 = " ".join(
-            c["text"] for c in clip_words_secs
-            if aligned_start0 <= c["start"] * 1000 <= aligned_end0
-        )
+        # --- Adjust timestamps ---
+        clip_words_secs = []
+        for c in clip_words:
+            if "start" in c and "end" in c:
+                clip_words_secs.append({
+                    "text": c.get("text", ""),
+                    "start": c["start"] + ext_start / 1000,
+                    "end":   c["end"]   + ext_start / 1000,
+                })
 
-    # --- Alignment method 2 ---
-    try:
-        aligned_start1, aligned_end1, _, _ = anchor_alignment(
-            clip_words_secs, quote
-        )
-    except Exception:
-        aligned_start1 = aligned_end1 = None
+        if not clip_words_secs:
+            raise RuntimeError("Whisper produced no usable word timestamps.")
 
-    aligned_quote1 = ""
-    if aligned_start1 is not None and aligned_end1 is not None:
-        aligned_quote1 = " ".join(
-            c["text"] for c in clip_words_secs
-            if aligned_start1 <= c["start"] * 1000 <= aligned_end1
-        )
+        # --- Alignment method 1 ---
+        try:
+            aligned_start0, aligned_end0, _ = iterative_alignment(
+                clip_words_secs,
+                quote,
+                start_ms,
+                end_ms,
+                min_ratio=0.95,
+                max_ratio=1.05,
+                max_iters=20,
+                verbose=False
+            )
+        except Exception:
+            aligned_start0 = aligned_end0 = None
 
-    # --- Fuzzy comparison (IDENTICAL to original) ---
-    candidates = {
-        0: aligned_quote0,
-        1: aligned_quote1,
-    }
+        aligned_quote0 = ""
+        if aligned_start0 is not None and aligned_end0 is not None:
+            aligned_quote0 = " ".join(
+                c["text"] for c in clip_words_secs
+                if aligned_start0 <= c["start"] * 1000 <= aligned_end0
+            )
 
-    best_key, _, _ = closest_candidate(quote, candidates)
+        # --- Alignment method 2 ---
+        try:
+            aligned_start1, aligned_end1, _, _ = anchor_alignment(
+                clip_words_secs, quote
+            )
+        except Exception:
+            aligned_start1 = aligned_end1 = None
 
-    if best_key == 0:
-        final_start = aligned_start0
-        final_end   = aligned_end0
-    else:
-        final_start = aligned_start1
-        final_end   = aligned_end1
+        aligned_quote1 = ""
+        if aligned_start1 is not None and aligned_end1 is not None:
+            aligned_quote1 = " ".join(
+                c["text"] for c in clip_words_secs
+                if aligned_start1 <= c["start"] * 1000 <= aligned_end1
+            )
 
-    if final_start is None or final_end is None:
-        raise RuntimeError("No valid alignment produced.")
+        # --- Fuzzy comparison (IDENTICAL to original) ---
+        candidates = {
+            0: aligned_quote0,
+            1: aligned_quote1,
+        }
 
-    # --- Extract final clip (+500ms tail) ---
-    final_clip = audio_full[final_start:final_end + 500]
+        best_key, _, _ = closest_candidate(quote, candidates)
 
-    final_info = {
-        "quote_name": quote_name,
-        "start_ms": final_start,
-        "end_ms": final_end,
-        "extended_window": (ext_start, ext_end),
-        "temp_extended_path": extended_path,
-        "method": best_key,
-    }
+        if best_key == 0:
+            final_start = aligned_start0
+            final_end   = aligned_end0
+        else:
+            final_start = aligned_start1
+            final_end   = aligned_end1
 
-    return final_clip, final_info
+        if final_start is None or final_end is None:
+            raise RuntimeError("No valid alignment produced.")
+
+        # --- Extract final clip (+500ms tail) ---
+        final_clip = audio_full[final_start:final_end + 500]
+
+        final_info = {
+            "quote_name": quote_name,
+            "start_ms": final_start,
+            "end_ms": final_end,
+            "extended_window": (ext_start, ext_end),
+            "temp_extended_path": extended_path,
+            "method": best_key,
+        }
+
+        return final_clip, final_info
+    finally:
+        # Free the large intermediates. final_clip is a copy
+        # (pydub slices copy the bytes), so deleting audio_full
+        # here is safe; final_clip is the pending return value
+        # and is not touched.
+        audio_full = None
+        extended_clip = None
+        dft = None
+        clip_words = None
+        clip_words_secs = None
+        gc.collect()
+        # Clear the MLX memory pool (Whisper's tensors).
+        # Guarded so the function still works if mlx is absent.
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
 
 def gen_audio_clips(
     audio_path,
@@ -1584,7 +1436,12 @@ def gen_audio_clips(
     # ---------------------------------------------------------
     # Load transcript JSON for the *source audio*
     # ---------------------------------------------------------
-    transcript_json = fs.read_json(transcript_path)
+    # May be a bare list of {text, start, end} records or a dict
+    # envelope (whisper.json: {"records": [...]}); normalize to
+    # the records list.
+    transcript_json = normalize_transcript_records(
+        fs.read_json(transcript_path)
+    )
 
     # ---------------------------------------------------------
     # Extract full clip
@@ -1629,7 +1486,11 @@ def gen_audio_clips(
     # ---------------------------------------------------------
     # Build hook clip
     # ---------------------------------------------------------
-    transcript_clip_json = fs.read_json(full_transcript_out)
+    # Same normalization as above: the clip transcription is
+    # normally a bare list, but normalize in case it is an envelope.
+    transcript_clip_json = normalize_transcript_records(
+        fs.read_json(full_transcript_out)
+    )
     hook_name = hook_clip_out.stem
 
     hook_clip_audio, hook_clip_info = extract_quote_clip(
@@ -1741,7 +1602,8 @@ def get_or_create_clip(
     transcript_path,
     fs,
     clip_meta: dict = None,
-    verbose=False
+    verbose=False,
+    force=False
 ):
     """
     High-level clip manager:
@@ -1752,6 +1614,9 @@ def get_or_create_clip(
     - Calls gen_audio_clips once to generate both clips
     - Writes metadata for both clips
     - All path inputs are defensively cast to Path
+    - force=True skips the cache and regenerates both clips
+      from the current audio/transcript, overwriting the
+      existing files and metadata.
     """
 
     # ---------------------------------------------------------
@@ -1794,10 +1659,11 @@ def get_or_create_clip(
         hook_meta_path = None
 
     # ---------------------------------------------------------
-    # Cache checks (independent)
+    # Cache checks (independent); force skips the cache and
+    # regenerates both clips from the current audio/transcript.
     # ---------------------------------------------------------
-    full_cached = full_clip_out.exists() and full_meta_path.exists()
-    hook_cached = (
+    full_cached = (not force) and full_clip_out.exists() and full_meta_path.exists()
+    hook_cached = (not force) and (
         hook_clip_out is None or
         (hook_clip_out.exists() and hook_meta_path.exists())
     )
@@ -1873,8 +1739,12 @@ def get_or_create_clip(
 
     fpath_full_transcript = str(result["full_transcript_path"])
 
-    c_transcript = fs.read_json(
-        fpath_full_transcript
+    # The clip transcription is normally a bare list of {text, start,
+    # end} records, but normalize in case it is a dict envelope
+    # (whisper.json: {"records": [...]}); the join below iterates
+    # the records directly, so it would break on a dict.
+    c_transcript = normalize_transcript_records(
+        fs.read_json(fpath_full_transcript)
     )
 
     c_transcript_text = ' '.join(

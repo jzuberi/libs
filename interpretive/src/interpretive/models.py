@@ -11,7 +11,6 @@ class NodeMetadata(BaseModel):
     class Config:
         extra = "allow"   # allow layer-specific metadata fields
 
-
 class LayerNode(TypedDict):
     id: str
     text: str

@@ -31,12 +31,17 @@ class LayerStorage:
 
     def __init__(
         self,
-        root: str | Path,
-        rag,
-        llm_backend_name: str,
+        root: str | Path = None,
+        rag = None,
+        llm_backend_name: str = '',
         llm_timeout: int = 30,
     ):
-        self.root = Path(root).expanduser().resolve()
+        if root:
+            self.root = Path(root).expanduser().resolve()
+        else:
+            root_path = rag.backend.path
+            self.root = Path(root_path).expanduser().resolve()
+
         self.fs = FileOps(root=self.root)
         self.rag = rag
 

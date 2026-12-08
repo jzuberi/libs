@@ -793,6 +793,159 @@ def read_asset_registry_markdown(path: Union[str, Path]) -> tuple[int, dict]:
     return version, registry
 
 
+def read_docket_rules_markdown(path: Union[str, Path]) -> tuple[int, list]:
+    """Load a SCOTUS docket classification rules Markdown file into
+    (version, rules).
+
+    Fixed format, fails loud, following the characteristics files:
+    a `#` title, a `version: N` line, then one `## <name>` section
+    per rule, in match order (first match wins), each with
+    `- key: value` lines:
+
+        ## amicus_brief
+        - match: contains
+        - text: amicus curiae | amici curiae | amicus brief
+        - case: insensitive
+        - event: amicus_brief
+
+    Keys: match (startswith/contains), text (one pattern, or
+    alternatives separated by " | " — any one hits), case
+    (sensitive/insensitive), event (non-empty). Optional:
+    before_grant (the event when the row's date is before the
+    cert-granted date), requires (a second substring that must also
+    be present, checked case-sensitively against the raw title).
+
+    Returns (version, rules): rules is a list of dicts in file
+    order: {name, match, texts, case, event, before_grant, requires}.
+    Unknown keys, missing fields, duplicate names, a bad match
+    kind or case, or an empty alternative in text raise ValueError.
+    """
+    text = Path(path).read_text(encoding="utf-8")
+    version = None
+    rules = []
+    seen = set()
+    current = None
+    current_spec = None
+    seen_section = False
+
+    def _finish_section():
+        nonlocal current, current_spec
+        if current is None:
+            return
+        spec = current_spec
+        missing = [k for k in ("match", "text", "case", "event")
+                   if k not in spec]
+        if missing:
+            raise ValueError(
+                f"docket rules {current!r}: missing keys "
+                f"{', '.join(missing)}"
+            )
+        if spec["match"] not in ("startswith", "contains"):
+            raise ValueError(
+                f"docket rules {current!r}: match must be "
+                f"startswith/contains, got {spec['match']!r}"
+            )
+        if spec["case"] not in ("sensitive", "insensitive"):
+            raise ValueError(
+                f"docket rules {current!r}: case must be "
+                f"sensitive/insensitive, got {spec['case']!r}"
+            )
+        if not spec["event"]:
+            raise ValueError(
+                f"docket rules {current!r}: event needs a value"
+            )
+        texts = [a.strip() for a in spec["text"].split("|")]
+        if not texts or any(not a for a in texts):
+            raise ValueError(
+                f"docket rules {current!r}: text needs >=1 "
+                f"non-empty alternative, got {spec['text']!r}"
+            )
+        spec["texts"] = texts
+        del spec["text"]
+        for k in ("before_grant", "requires"):
+            if k in spec and not spec[k]:
+                raise ValueError(
+                    f"docket rules {current!r}: {k} needs a value "
+                    f"when present"
+                )
+        spec.setdefault("before_grant", None)
+        spec.setdefault("requires", None)
+        spec["name"] = current
+        rules.append(spec)
+        current = None
+        current_spec = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("# ") and current is None and version is None:
+            continue  # title
+        if line.startswith("## "):
+            _finish_section()
+            seen_section = True
+            current = line[3:].strip()
+            if not current:
+                raise ValueError("docket rules: empty rule name")
+            if current in seen:
+                raise ValueError(
+                    f"docket rules: duplicate rule {current!r}"
+                )
+            seen.add(current)
+            current_spec = {}
+            continue
+        if line.startswith("version:"):
+            if version is not None:
+                raise ValueError("docket rules: duplicate version")
+            try:
+                version = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                raise ValueError(
+                    f"docket rules: version must be an integer, "
+                    f"got {line!r}"
+                )
+            if version < 1:
+                raise ValueError(
+                    f"docket rules: version must be positive, "
+                    f"got {version}"
+                )
+            continue
+        if line.startswith("- ") and current is not None:
+            body = line[2:]
+            if ":" not in body:
+                raise ValueError(
+                    f"docket rules {current!r}: malformed line "
+                    f"{raw_line!r} (expected '- key: value')"
+                )
+            key, value = body.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            if key not in ("match", "text", "case", "event",
+                           "before_grant", "requires"):
+                raise ValueError(
+                    f"docket rules {current!r}: unknown key {key!r}"
+                )
+            if key in current_spec:
+                raise ValueError(
+                    f"docket rules {current!r}: duplicate key {key!r}"
+                )
+            current_spec[key] = value
+            continue
+        if line.startswith("#"):
+            continue  # other headings / prose
+        if not seen_section:
+            continue  # intro prose before the first section
+        raise ValueError(
+            f"docket rules: unexpected line {raw_line!r}"
+        )
+    _finish_section()
+    if version is None:
+        raise ValueError("docket rules: missing version line")
+    if not rules:
+        raise ValueError("docket rules: no rules defined")
+    return version, rules
+
+
 def _parse_workflow_states(body, fpath, section):
     """Parse a `- <name>: <description>` list into {name: description}."""
     out = {}

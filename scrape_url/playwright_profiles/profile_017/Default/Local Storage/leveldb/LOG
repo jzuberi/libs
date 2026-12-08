@@ -1,0 +1,59 @@
+2026/10/29-20:49:25.984 d1349 Creating DB /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_017/Default/Local Storage/leveldb since it was missing.
+2026/10/29-20:49:25.989 d1349 Reusing MANIFEST /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_017/Default/Local Storage/leveldb/MANIFEST-000001
+2026/10/29-21:00:50.555 d134c Level-0 table #5: started
+2026/10/29-21:00:50.561 d134c Level-0 table #5: 23730 bytes OK
+2026/10/29-21:00:50.563 d134c Delete type=0 #3
+2026/10/29-21:11:50.558 d134c Level-0 table #7: started
+2026/10/29-21:11:50.565 d134c Level-0 table #7: 23635 bytes OK
+2026/10/29-21:11:50.569 d134c Delete type=0 #4
+2026/10/30-19:40:46.223 d134c Level-0 table #9: started
+2026/10/30-19:40:46.228 d134c Level-0 table #9: 23545 bytes OK
+2026/10/30-19:40:46.230 d134c Delete type=0 #6
+2026/10/30-21:40:46.332 d134c Level-0 table #11: started
+2026/10/30-21:40:46.335 d134c Level-0 table #11: 20088 bytes OK
+2026/10/30-21:40:46.337 d134c Delete type=0 #8
+2026/10/30-22:10:43.733 d1349 Level-0 table #13: started
+2026/10/30-22:10:43.739 d1349 Level-0 table #13: 19857 bytes OK
+2026/10/30-22:10:43.741 d1349 Delete type=0 #10
+2026/10/30-22:35:46.358 d134c Level-0 table #15: started
+2026/10/30-22:35:46.363 d134c Level-0 table #15: 19804 bytes OK
+2026/10/30-22:35:46.365 d134c Delete type=0 #12
+2026/10/30-22:35:46.366 d134c Compacting 4@0 + 1@1 files
+2026/10/30-22:35:46.369 d134c Generated table #16@0: 4 keys, 4135 bytes
+2026/10/30-22:35:46.369 d134c Compacted 4@0 + 1@1 files => 4135 bytes
+2026/10/30-22:35:46.370 d134c compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/10/30-22:35:46.371 d134c Delete type=2 #15
+2026/10/30-22:35:46.372 d134c Delete type=2 #7
+2026/10/30-22:35:46.372 d134c Delete type=2 #13
+2026/10/30-22:35:46.372 d134c Delete type=2 #11
+2026/10/30-22:35:46.372 d134c Delete type=2 #9
+2026/10/30-23:00:43.695 d1349 Level-0 table #18: started
+2026/10/30-23:00:43.698 d1349 Level-0 table #18: 19812 bytes OK
+2026/10/30-23:00:43.701 d1349 Delete type=0 #14
+2026/10/30-23:30:43.724 d134c Level-0 table #20: started
+2026/10/30-23:30:43.732 d134c Level-0 table #20: 19825 bytes OK
+2026/10/30-23:30:43.738 d134c Delete type=0 #17
+2026/10/30-23:55:43.787 d134c Level-0 table #22: started
+2026/10/30-23:55:43.793 d134c Level-0 table #22: 19894 bytes OK
+2026/10/30-23:55:43.796 d134c Delete type=0 #19
+2026/10/31-00:20:43.746 d134c Level-0 table #24: started
+2026/10/31-00:20:43.751 d134c Level-0 table #24: 19885 bytes OK
+2026/10/31-00:20:43.754 d134c Delete type=0 #21
+2026/10/31-00:20:43.757 d134c Compacting 4@0 + 1@1 files
+2026/10/31-00:20:43.760 d134c Generated table #25@0: 4 keys, 4161 bytes
+2026/10/31-00:20:43.761 d134c Compacted 4@0 + 1@1 files => 4161 bytes
+2026/10/31-00:20:43.762 d134c compacted to: files[ 0 1 1 0 0 0 0 ]
+2026/10/31-00:20:43.763 d134c Delete type=2 #16
+2026/10/31-00:20:43.763 d134c Delete type=2 #20
+2026/10/31-00:20:43.763 d134c Delete type=2 #22
+2026/10/31-00:20:43.763 d134c Delete type=2 #18
+2026/10/31-00:20:43.763 d134c Delete type=2 #24
+2026/10/31-00:45:43.819 d134c Level-0 table #27: started
+2026/10/31-00:45:43.823 d134c Level-0 table #27: 19835 bytes OK
+2026/10/31-00:45:43.826 d134c Delete type=0 #23
+2026/10/31-01:15:43.621 d134c Level-0 table #29: started
+2026/10/31-01:15:43.626 d134c Level-0 table #29: 19855 bytes OK
+2026/10/31-01:15:43.633 d134c Delete type=0 #26
+2026/10/31-01:40:43.840 d134c Level-0 table #31: started
+2026/10/31-01:40:43.848 d134c Level-0 table #31: 19881 bytes OK
+2026/10/31-01:40:43.859 d134c Delete type=0 #28

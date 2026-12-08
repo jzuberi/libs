@@ -2,7 +2,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import os, sys
 
-import hashlib
 import subprocess
 import re
 
@@ -11,6 +10,7 @@ from dataclasses import dataclass
 from file_ops import FileOps, jsonable, list_files, str_id
 from ingestion import DataSourceBase
 from ingestion.core.types import IngestionTask
+from ingestion.core.utils import sanitize_filename, url_id
 
 
 import os
@@ -18,7 +18,6 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
-import hashlib
 import requests
 from requests.adapters import HTTPAdapter, Retry
 
@@ -43,13 +42,7 @@ home_dir = './'
 path_home_dir = Path(home_dir)
 fs = FileOps(path_home_dir)
 
-
-
-def sanitize_filename(name: str) -> str:
-    """Make a safe deterministic filename."""
-    return re.sub(r"[^\w\-]+", "_", name).strip("_")
-
-
+import hashlib
 
 def download_stream(
     url: str,
@@ -219,11 +212,6 @@ def get_or_run_transcription(
     return fpath_transcribed
 
 
-def url_id(url: str) -> str:
-    h = hashlib.sha256(url.encode("utf-8")).hexdigest()
-    return h[:16]   # 16 chars = 64 bits of collision resistance
-
-
 def fetch_web_audio(
         urls: List, 
         base_dir: str, 
@@ -277,11 +265,13 @@ def fetch_web_audio(
         fs.write_json(fpath_info, audio_info)
 
         # return ingestion-style result
+        # (transcription_path is None, not the string 'None',
+        # when transcribe=False)
         results.append({
             "id": url_hash,
             "url": url,
             "audio_path": str(audio_path).replace(str(base_dir),'./'),
-            "transcription_path": str(fpath_transcribed).replace(str(base_dir),'./'),
+            "transcription_path": str(fpath_transcribed).replace(str(base_dir),'./') if fpath_transcribed else None,
             "info_path": str(fpath_info).replace(str(base_dir),'./'),
             "status": "downloaded" if audio_path else "error",
         })
@@ -291,13 +281,19 @@ def fetch_web_audio(
 
 class DataSourceWebAudio(DataSourceBase):
     """
-    Ingestion source for YouTube audio + transcription.
+    Ingestion source for web audio + transcription.
+
+    Migrated to DataSourceBase v2: fetch() is pure task
+    selection (no download, no log write); the download moved
+    to apply_update(). Task/log id is url_id(url), same as
+    the old fetch_web_audio result id, so existing log files
+    stay readable.
 
     fetch() requires:
-        mode="records", vrecords=[{url, channel, title}, ...]
+        mode="single_video", url=<url>, transcribe=<bool>
 
     run() supports:
-        src.run(mode="records", vrecords=my_list)
+        src.run(mode="single_video", url=my_url)
     """
 
     def __init__(
@@ -306,45 +302,67 @@ class DataSourceWebAudio(DataSourceBase):
         base_dir: str,
         log_path: str,
         destination_root: Optional[str] = None,
+        fs: Any = None,
         config: Optional[Dict[str, Any]] = None,
     ):
-        super().__init__(name, log_path, config)
+        # destination_root is kept only so old call sites keep
+        # working; destination was removed from the base and
+        # this value is ignored.
+        super().__init__(
+            name=name,
+            log_path=log_path,
+            fs=fs or globals()["fs"],
+            config=config,
+        )
 
         self.base_dir = base_dir
-        self.destination = None
 
-        # DO NOT override log_path — use the one passed in
-        # self.log_path = log_path  # already set by base class
+        # Ensure log file exists and contains a valid JSON list.
+        log_file = Path(log_path)
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if not log_file.exists():
+            self.fs.write_json(log_file, [])
 
-    # ------------------------------------------------------------
-    # FETCH PHASE → call helper + build tasks + write logs
-    # ------------------------------------------------------------
+    def update(self):
+        pass
 
     def get_url_info(self, web_url):
-    
-        log_web = self.retrieve_log({'id':str_id(web_url)})
+
+        log_web = self.retrieve_log({'id': url_id(web_url)})
 
         if not log_web:
 
             return {}
 
-        fpath_audio = self.base_dir + log_web['metadata']['audio_path'].replace('./','')
-        fpath_transcribed = self.base_dir + log_web['metadata']['transcription_path'].replace('./','')
+        meta = log_web['metadata']
+        audio_rel = meta.get('audio_path') or ''
+        trans_rel = meta.get('transcription_path') or ''
+        # transcription_path may be None (or the old 'None' string)
+        if trans_rel in (None, 'None'):
+            trans_rel = ''
+        # audio_path is './/<hash>/<hash>.mp3' (pre-existing
+        # double slash from replace(base_dir, './')). Strip the
+        # leading slashes after removing './' so Path-joining
+        # does not treat it as absolute and drop base_dir.
+        def _join(rel):
+            return Path(str(self.base_dir).rstrip('/') + '/' + rel.replace('./', '').lstrip('/'))
+        fpath_audio = _join(audio_rel)
+        fpath_transcribed = _join(trans_rel) if trans_rel else None
 
         url_response = {
-            'id':str_id(web_url),
-            'fpath_audio':fpath_audio if Path(fpath_audio).exists() else None,
-            'fpath_transcribed':fpath_transcribed if Path(fpath_transcribed).exists() else None,
+            'id': url_id(web_url),
+            'fpath_audio': fpath_audio if fpath_audio.exists() else None,
+            'fpath_transcribed': fpath_transcribed if fpath_transcribed and fpath_transcribed.exists() else None,
         }
 
         return url_response
 
     def transcribe(self, url):
-    
+
         if not url:
             raise ValueError("single_video mode requires url")
 
-        query_response = self.query_datasource({'url':url})
+        query_response = self.query_datasource({'url': url})
 
         if not query_response:
             raise ValueError("no existing record of url to transcribe, download first")
@@ -369,25 +387,22 @@ class DataSourceWebAudio(DataSourceBase):
         fpath_transcribed = au.get_or_run_transcription(
             mp3_path,
             fpath_transcribed,
-            fs,
+            self.fs,
         )
 
         print("transcription successful")
 
-        log_record = self.retrieve_log(
-            {'id':log_id}
+        self.edit_log(
+            log_id,
+            ['metadata', 'transcription_path'],
+            './' + log_id + '/' + log_id + '.json',
         )
 
-        log_record['metadata']['transcription_path'] = './' + log_id + '/' + log_id + '.json'
+        return fpath_transcribed
 
-        fs.upsert_json_records(
-            self.log_path,
-            [log_record],
-            key="id",
-        )
-
-        return(fpath_transcribed)
-
+    # ------------------------------------------------------------
+    # FETCH (PURE TASK SELECTION — no download, no log write)
+    # ------------------------------------------------------------
     def fetch(
         self,
         mode: str,
@@ -401,74 +416,49 @@ class DataSourceWebAudio(DataSourceBase):
         if not url:
             raise ValueError("need to provide url")
 
-        # 🔥 USE YOUR FUNCTION DIRECTLY
-        results = fetch_web_audio(
-            [url], 
-            self.base_dir, 
-            transcribe=transcribe
-        )
-
-        tasks: List[IngestionTask] = []
-        download_log: List[Dict[str, Any]] = []
-
-        for item in results:
-            status = item["status"]
-
-            # Normalize status
-            if status == "downloaded":
-                task_status = "pending"
-            else:
-                task_status = "error"
-
-            metadata = {
-                "url": item["url"],
-                "audio_path": item["audio_path"],
-                "transcription_path": item["transcription_path"],
-                "info_path": item["info_path"],
+        # No download here — apply_update() does it. The
+        # transcribe flag is carried in metadata for apply.
+        # title=url keeps the old log name (which was the url).
+        task: IngestionTask = {
+            "id": url_id(url),
+            "status": "pending",
+            "metadata": {
+                "url": url,
+                "title": url,
+                "transcribe": transcribe,
                 "source": "web",
                 "mode": mode,
-            }
+            },
+        }
 
-            destination_info = {
-                "source_path": item["audio_path"],
-                "filename": f"{item['id']}.mp3",
-            }
-
-            task: IngestionTask = {
-                "status": task_status,
-                "metadata": metadata,
-                "destination_info": destination_info,
-            }
-
-            if task_status == "error":
-                task["error"] = status
-
-            tasks.append(task)
-
-            # canonical log entry
-            log_entry = {
-                "id": item["id"],
-                "name": " ".join([item["url"]]),
-                "text": " ".join([item["url"]]),
-                "metadata": {
-                    **item,
-                    "downloaded": (task_status == "pending"),
-                },
-            }
-
-            download_log.append(log_entry)
-
-        # deterministic log write
-        fs.upsert_json_records(
-            self.log_path,
-            download_log,
-            key="id",
-        )
-
-        return tasks
+        return [task]
 
     # ------------------------------------------------------------
-    # APPLY PHASE (optional)
+    # APPLY (REAL INGESTION — download happens here)
     # ------------------------------------------------------------
     def apply_update(self):
-        return self.context.metadata
+        metadata = self.context.metadata
+        url = metadata["url"]
+
+        results = fetch_web_audio(
+            [url],
+            self.base_dir,
+            transcribe=metadata.get("transcribe", False),
+        )
+        item = results[0]
+        if item["status"] != "downloaded":
+            # Base _run_task catches this and writes an error
+            # item record; fetch no longer pre-marks error tasks.
+            raise RuntimeError(f"download failed for {url}: {item['status']}")
+
+        metadata.update({
+            "id": item["id"],
+            "audio_path": item["audio_path"],
+            "transcription_path": item["transcription_path"],
+            "info_path": item["info_path"],
+            "downloaded": True,
+        })
+
+        # No manual log write: finalize() writes the item record
+        # from context.metadata.
+        return metadata

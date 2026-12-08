@@ -135,13 +135,82 @@ def get_closest(
 
     return sorted_strings
 
+def llm_equivalent(a: str, b: str, llm_call) -> bool:
+    """
+    Uses the provided llm_call function to determine semantic equivalence.
+    Returns True if the LLM says the two texts describe the same event/story.
+    """
+
+    prompt = f"""
+Determine whether the following two texts describe the SAME EVENT or STORY.
+Respond ONLY with JSON:
+
+{{
+  "equivalent": true or false,
+  "reason": "short explanation"
+}}
+
+Text A:
+{a}
+
+Text B:
+{b}
+
+### IMPORTANT RULES
+
+Two texts are equivalent ONLY IF:
+- They refer to the same specific event, incident, announcement, meeting, launch, decision, or factual occurrence.
+- OR one text refers to a general category and the other refers to a specific instance of that category.
+  (Example: "any Chinese city such as Beijing" is equivalent to "Shanghai")
+
+Two texts are NOT equivalent if:
+- They refer to different specific events, locations, companies, products, people, or incidents.
+- They describe different specific instances of a category.
+  (Example: "Beijing" is not equivalent to "Shanghai")
+
+### EXAMPLES
+
+Equivalent:
+1. "any Chinese city such as Beijing"
+   "Shanghai"
+   → general category + specific instance
+
+2. "any US tech company"
+   "Apple"
+   → general category + specific instance
+
+3. "Biden met Xi in Geneva today."
+   "US and China leaders held a summit in Geneva today."
+   → same event
+
+Not Equivalent:
+1. "Beijing"
+   "Shanghai"
+   → different specific cities
+
+2. "Apple released the iPhone 16."
+   "Samsung announced the Galaxy S25."
+   → different product launches
+
+3. "A wildfire occurred in Northern California."
+   "Flooding affected Southern California."
+   → different events
+
+Now determine equivalence for Text A and Text B.
+"""
+
+    resp = llm_call(prompt)
+    print(resp)
+
+    return bool(getattr(resp, "equivalent", False))
+
 
 class SemanticSubgraph:
     
     def __init__(
         self,
         embed_fn,
-        llm_fn=None,
+        text_is_equiv=llm_equivalent,
         llm_call=None,
         sample_size=5000,
         fuzz_threshold=0.92,
@@ -156,7 +225,7 @@ class SemanticSubgraph:
         random_state=None,
     ):
         self.embed_fn = embed_fn
-        self.llm_fn = llm_fn
+        self.text_is_equiv = text_is_equiv
         self.llm_call = llm_call
         self.sample_size = sample_size
         self.fuzz_threshold = fuzz_threshold
@@ -395,7 +464,7 @@ class SemanticSubgraph:
                 if avg_equiv < equiv_threshold:
                     break
     
-            is_equiv = self.llm_fn(filtered[i], filtered[j], self.llm_call)
+            is_equiv = self.text_is_equiv(filtered[i], filtered[j], self.llm_call)
             equiv_history.append(1 if is_equiv else 0)
     
             if not is_equiv:

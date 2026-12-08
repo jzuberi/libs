@@ -1,0 +1,8 @@
+2026/11/30-23:15:55.110 d0474d Creating DB /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_284/Default/Session Storage since it was missing.
+2026/11/30-23:15:55.114 d0474d Reusing MANIFEST /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_284/Default/Session Storage/MANIFEST-000001
+2026/12/01-02:54:23.275 d0474d Level-0 table #5: started
+2026/12/01-02:54:23.282 d0474d Level-0 table #5: 9371 bytes OK
+2026/12/01-02:54:23.287 d0474d Delete type=0 #3
+2026/12/01-03:04:23.280 d0474d Level-0 table #7: started
+2026/12/01-03:04:23.286 d0474d Level-0 table #7: 11204 bytes OK
+2026/12/01-03:04:23.289 d0474d Delete type=0 #4
