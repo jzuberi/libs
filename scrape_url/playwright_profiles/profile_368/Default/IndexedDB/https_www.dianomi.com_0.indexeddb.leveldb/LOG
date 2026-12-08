@@ -1,6 +1,0 @@
-2026/12/07-01:52:13.209 27a630 Creating DB /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_368/Default/IndexedDB/https_www.dianomi.com_0.indexeddb.leveldb since it was missing.
-2026/12/07-01:52:13.213 27a630 Reusing MANIFEST /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_368/Default/IndexedDB/https_www.dianomi.com_0.indexeddb.leveldb/MANIFEST-000001
-2026/12/07-01:52:17.697 27a631 Level-0 table #5: started
-2026/12/07-01:52:17.699 27a631 Level-0 table #5: 381 bytes OK
-2026/12/07-01:52:17.701 27a631 Delete type=0 #3
-2026/12/07-01:52:17.702 27a631 Manual compaction at level-0 from (begin) .. (end); will stop at (end)

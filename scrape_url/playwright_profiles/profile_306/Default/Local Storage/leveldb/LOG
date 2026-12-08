@@ -1,8 +1,0 @@
-2026/12/02-23:47:26.068 ed4986 Creating DB /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_306/Default/Local Storage/leveldb since it was missing.
-2026/12/02-23:47:26.073 ed4986 Reusing MANIFEST /Users/pense/projects/libs/scrape_url/playwright_profiles/profile_306/Default/Local Storage/leveldb/MANIFEST-000001
-2026/12/03-02:37:57.398 ed4989 Level-0 table #5: started
-2026/12/03-02:37:57.403 ed4989 Level-0 table #5: 23761 bytes OK
-2026/12/03-02:37:57.410 ed4989 Delete type=0 #3
-2026/12/03-02:47:57.422 ed4989 Level-0 table #7: started
-2026/12/03-02:47:57.426 ed4989 Level-0 table #7: 23373 bytes OK
-2026/12/03-02:47:57.429 ed4989 Delete type=0 #4

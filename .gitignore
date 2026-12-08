@@ -33,3 +33,4 @@ env/
 .idea/
 .vscode/
 
+scrape_url/playwright_profiles/

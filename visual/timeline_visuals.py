@@ -37,6 +37,7 @@ things in a notebook).
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -79,12 +80,22 @@ DEFAULT_STYLE = {
     # Edge margin for the spine labels (2026-12-05): a label's
     # edge never comes closer than this to the frame edge.
     # The clamp uses the label's own half-width plus this.
-    "label_edge_margin": 40,
+    # 0 since 2026-12-08: with the real measured width, a 40px
+    # margin pushed "Petition Filed" right of its dot (the dot
+    # is at spine_margin_x=120 and the label is ~281px wide,
+    # so it cannot centre on the dot at all unless it runs to
+    # the frame edge); the end labels now centre on their dots
+    # as far as the frame allows.
+    "label_edge_margin": 0,
     # Gap between the spine band and the card (2026-12-05,
     # raised from the hardcoded 40): the below-spine labels
     # live in the band's lower half, and the card sits further
-    # down so they have breathing room.
-    "spine_card_gap": 80,
+    # down so they have breathing room. Tightened 80 -> 60 on
+    # 2026-12-07 to give the card back the room the docket
+    # line and the bigger spine labels took; 60 -> 40 on
+    # 2026-12-08 to bring the card closer to the timeline so
+    # the window can run longer downward.
+    "spine_card_gap": 40,
     # Gap between the header and the timeline (2026-12-05):
     # the gap_after on the last header block (the subtitle
     # when there is one, the title when there isn't). The
@@ -92,11 +103,13 @@ DEFAULT_STYLE = {
     # values (28 with no subtitle, 48 after a subtitle), so
     # this is 80 — and the header divider below sits in it,
     # so the total header-to-spine distance is this plus the
-    # divider block (24) plus divider_spine_gap.
-    "header_spine_gap": 80,
+    # divider block (24) plus divider_spine_gap. Tightened
+    # 80 -> 60 on 2026-12-07 (see spine_card_gap).
+    "header_spine_gap": 60,
     # Gap between the header divider and the spine band
     # (2026-12-05): the gap_after on the divider block.
-    "divider_spine_gap": 40,
+    # Tightened 40 -> 30 on 2026-12-07 (see spine_card_gap).
+    "divider_spine_gap": 30,
     # The header divider (2026-12-05): a very subtle
     # horizontal line between the header and the timeline,
     # visible on the left and fading to transparent on the
@@ -119,8 +132,8 @@ DEFAULT_STYLE = {
     "track_color": "#475569",
     "future_outline_color": "#64748b",
     "future_outline_width": 2,
-    "focus_label_size": 36,
-    "focus_label_gap": 48,
+    "focus_label_size": 44,
+    "focus_label_gap": 40,
     "focus_label_clamp": 180,
     # Non-focus spine labels (2026-12-05): in the focus view
     # every event's name sits by its dot. The focus event is
@@ -133,7 +146,7 @@ DEFAULT_STYLE = {
     # leave room for all of them at 36px. A label wider than
     # its slot wraps onto two lines at " / " instead of
     # crowding its neighbour (see spine_elements).
-    "spine_label_size": 36,
+    "spine_label_size": 44,
     # Nofocus list geometry (spine + event list, one SVG).
     "list_height": 1480,
     "list_spine_y": 60,
@@ -151,8 +164,9 @@ DEFAULT_STYLE = {
     "kicker_size": 40,
     # Gap between the title and the subtitle (2026-12-05, raised
     # from the hardcoded 10 — the title and subtitle read as one
-    # block). A knob, so it can be tuned per asset.
-    "title_subtitle_gap": 28,
+    # block). A knob, so it can be tuned per asset. Tightened
+    # 28 -> 20 on 2026-12-07 (see spine_card_gap).
+    "title_subtitle_gap": 20,
     "subtitle_size": 42,
     "kicker_color_rgb": [56, 189, 248],
     # Title / detail fitting (inviolable ratio, capped detail).
@@ -213,6 +227,14 @@ DEFAULT_STYLE = {
     # (source/speaker/date), exact. Both are brand keys.
     "detail_size": None,
     "detail_source_size": None,
+    # Gap between detail lines in the card (2026-12-07):
+    # tightened from slides' default 10 to 6 so more lines
+    # fit in the window, then back to 10 on 2026-12-08 —
+    # 6 was too tight for 56px bold across 8 lines. The
+    # window is set by the line cap, not the gap, so 10 costs
+    # no lines. A brand key, so it can be tuned per project
+    # alongside the detail sizes.
+    "detail_line_gap": 10,
     # Scroll mode for long excerpts (2026-12-07): when the
     # detail is longer than this many words, the video scrolls
     # it instead of showing it all at once — a wall of tiny
@@ -230,8 +252,9 @@ DEFAULT_STYLE = {
     # up small anyway. Capping the chunk keeps the font large;
     # readability wins over an exact window match (the fade
     # masks the size difference). Tune it — fewer lines, larger
-    # text; more lines, smaller text.
-    "poster_max_lines": 6,
+    # text; more lines, smaller text. Raised 6 -> 8 on
+    # 2026-12-08 so the window runs longer downward.
+    "poster_max_lines": 8,
     # Step 6 — text-driven duration (the text is the centre of
     # gravity, so the duration comes from the text, not audio).
     "reading_wps": 3.0,
@@ -535,10 +558,30 @@ def event_color(i, n, style):
 # ----------------------------------------------------------------
 # Spine: the Step 1 ring spine (direction D) as SVG elements.
 # ----------------------------------------------------------------
+def _label_text_width(text, size, weight, fonts):
+    """Width of a spine label in px, or None when it cannot be
+    measured (no fonts). Measured with the real font, not the
+    0.55em-per-char estimate — the estimate overstates narrow
+    names ("Petition Filed" measures 281px against an estimate
+    of 339px at 44px), which pushes the first label right of
+    its dot. Falls back to the estimate when fonts is None.
+    """
+    if not fonts:
+        return None
+    path = fonts.get("bold" if weight == "bold" else "regular")
+    if not path:
+        return None
+    try:
+        font = ImageFont.truetype(str(path), int(size))
+    except Exception:
+        return None
+    return font.getlength(text)
+
+
 def spine_elements(events, focus_id=None, style=None, width=1080,
                    spine_y=100, max_dot=None, gradient_end=None,
                    show_label=True, show_gradient=True,
-                   show_track=True, min_dot=0):
+                   show_track=True, min_dot=0, fonts=None):
     """The spine + nodes (+ focus label) as SVG elements — defs,
     line, halo circles, ring dots / the filled focus dot / the
     hollow future outlines — to embed inside an <svg>.
@@ -752,15 +795,24 @@ def spine_elements(events, focus_id=None, style=None, width=1080,
                 size = style["spine_label_size"]
                 weight = "normal"
                 fill = style["grey"]
-            # Half-width estimate (DejaVu Sans averages ~0.55em
-            # per char); the clamp keeps the label on-frame.
+            # Half-width: the measured text width when fonts
+            # are available, else the 0.55em-per-char estimate.
+            # The estimate overstates narrow names, which is
+            # what pushed "Petition Filed" right of its dot.
             name = e["name"]
             lines = [name]
             if (len(name) * size * 0.55 > slot
                     and " / " in name):
                 head, tail = name.split(" / ", 1)
                 lines = [head + " /", tail]
-            half = max(len(ln) for ln in lines) * size * 0.55 / 2
+            _measured = None
+            if fonts:
+                _w = [_label_text_width(ln, size, weight, fonts)
+                      for ln in lines]
+                if all(w is not None for w in _w):
+                    _measured = max(_w) / 2
+            half = (_measured if _measured is not None else
+                    max(len(ln) for ln in lines) * size * 0.55 / 2)
             edge = style["label_edge_margin"]
             label_cx = min(max(cx, edge + half),
                            width - edge - half)
@@ -808,17 +860,21 @@ def header_divider_svg(style=None, width=1080, height=24):
 
 
 def focus_spine_svg(events, focus_id, style=None, width=1080,
-                    height=280, **stage):
+                    height=280, fonts=None, **stage):
     """Spine for the focus asset: the shared ring spine in a
     band. Stage parameters pass through to spine_elements (the
     animation renders the spine in layers); the defaults give
-    the static spine."""
+    the static spine. fonts ({"regular", "bold"} paths) lets
+    the label clamp measure the real text width; without it
+    the clamp falls back to the 0.55em-per-char estimate.
+    """
     style = style or dict(DEFAULT_STYLE)
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" '
         f'viewBox="0 0 {width} {height}">\n'
         + spine_elements(events, focus_id=focus_id, style=style,
-                         width=width, spine_y=height // 2, **stage)
+                         width=width, spine_y=height // 2,
+                         fonts=fonts, **stage)
         + "\n</svg>")
 
 
@@ -854,7 +910,7 @@ def list_svg(events, style=None, width=1080, height=None,
             col = event_color(i, n, style)
             name_fill = style["light"]
             name_weight = "bold"
-            date_text = e.get("date") or ""
+            date_text = _human_date(e.get("date"))
         parts.append(
             f'<circle cx="120" cy="{y + 10:.0f}" r="{style["list_dot_r"]}" fill="{col}" />')
         parts.append(
@@ -896,6 +952,23 @@ def header_blocks(title, kicker, subtitle, case_size, style=None):
                        "color": [226, 232, 240], "align": "left",
                        "gap_after": style["header_spine_gap"]})
     return blocks
+
+
+def _human_date(iso):
+    """An ISO date ("2026-12-04") as a human date ("Dec 4, 2026").
+
+    Returns "" for a missing date and the input unchanged when
+    it is not an ISO date, so a render never fails on a date it
+    cannot read. Used for the card header and the nofocus list,
+    so both posters show the same format.
+    """
+    if not iso:
+        return ""
+    try:
+        d = date.fromisoformat(str(iso)[:10])
+    except ValueError:
+        return iso
+    return f"{d:%b} {d.day}, {d.year}"
 
 
 def card_block(event, events, fonts, style=None, detail_base=None,
@@ -1039,7 +1112,7 @@ def card_block(event, events, fonts, style=None, detail_base=None,
             lines.append({"text": event["speaker"], "font": "bold",
                           "size": meta_size, "color": [255, 255, 255],
                           "gap_after": 12})
-        lines.append({"text": event["date"], "font": "regular",
+        lines.append({"text": _human_date(event["date"]), "font": "regular",
                       "size": meta_size, "color": [226, 232, 240],
                       "gap_after": 12})
     if symbol:
@@ -1052,6 +1125,7 @@ def card_block(event, events, fonts, style=None, detail_base=None,
     if detail_shown:
         lines.append({"text": detail_shown, "font": "bold",
                       "size": detail_size,
+                      "line_gap": style["detail_line_gap"],
                       "color": [255, 255, 255], "gap_after": 48})
     # No bottom metadata — the source, speaker, and date all
     # moved to the top (2026-12-07).
@@ -1367,7 +1441,10 @@ _BRAND_TO_STYLE = {"navy": "navy_hex",
                    "bed_file": "bed_file",
                    "subtitle_max_chars": "subtitle_max_chars",
                    "detail_size": "detail_size",
-                   "detail_source_size": "detail_source_size"}
+                   "detail_source_size": "detail_source_size",
+                   "detail_line_gap": "detail_line_gap",
+                   "spine_label_size": "spine_label_size",
+                   "focus_label_size": "focus_label_size"}
 
 
 def timeline_asset_config(events, focus, title, asset_name=None,
@@ -1706,7 +1783,7 @@ def generate_timeline_asset(config, out_dir, force=False,
     spine_path = asset_dir / "spine_focus.svg"
     if focus_ids:
         spine_path.write_text(focus_spine_svg(events, focus_ids[0],
-                                              style))
+                                              style, fonts=fonts))
     list_path = asset_dir / "spine_list_nofocus.svg"
     list_path.write_text(list_svg(events, style))
     divider_path = asset_dir / "header_divider.svg"
@@ -1776,14 +1853,13 @@ def generate_timeline_asset(config, out_dir, force=False,
                                 spine_path, _div_path)
         _si = _layout["scroll_info"]
         if _si is not None:
-            # The first window, capped at poster_max_lines: a
-            # long window makes the card so tall the layout
-            # scales the font down to fit. Capping keeps the
-            # text large; the fade masks the size difference
-            # with the video's window.
-            _n = min(_si["window"], style["poster_max_lines"])
-            _first = _si["lines"][:_n]
-            _poster_words = len(" ".join(_first).split())
+            # The chunk the layout's two-pass probe settled on
+            # (chunk_words): the first window's words, trimmed
+            # so the card's "..." does not push it past the
+            # window. Using the layout's count — not a fresh
+            # count of the scroll lines — keeps the poster the
+            # same chunk the video card was built from.
+            _poster_words = _layout["chunk_words"]
         _render_poster(
             _focus_blocks(title_size, detail_base,
                           detail_words=_poster_words),
@@ -2028,18 +2104,16 @@ def _scroll_info(card_measured, card_y, focus_event, detail_base,
     the readable detail size (detail_base), not the
     stepped-down size the full-text card uses, and the detail
     is re-wrapped at that font in the card's inner width. The
-    viewport is the measured detail block's y-range — the card
-    itself is still the full-text card, and the window fills
-    that viewport: window = how many scroll lines fit in it.
-    The window is capped at style["poster_max_lines"], so the
-    video shows the same number of lines as the poster chunk
-    (2026-12-07: the poster is capped at 6 lines to keep the
-    font large, but the video's window came out at 7, so the
-    window visibly grew at the fade). The viewport height is
-    capped to the window too (window * scroll_line_h), not
-    the full detail block — capping only the window number
-    would leave the viewport tall and the scroll math wrong.
-    Returns None when the detail is short enough to show whole.
+    window is the number of scroll lines shown at once:
+    style["poster_max_lines"], when the detail has that many
+    lines (2026-12-08: it was derived from the measured
+    detail block's height, which capped the window below the
+    line cap for a 56px detail, so raising the cap alone added
+    no lines). The video's card is rebuilt from the same
+    chunk as the poster, so the viewport (window *
+    scroll_line_h) fills the chunk card's detail block by
+    construction. Returns None when the detail is short
+    enough to show whole.
     """
     desc = " ".join(focus_event["desc"].split())
     if len(desc.split()) <= style["scroll_words_threshold"]:
@@ -2050,8 +2124,14 @@ def _scroll_info(card_measured, card_y, focus_event, detail_base,
         "bold", int(max(1, detail_base * g_anim)))
     base_h = (scroll_font.getbbox("Ag")[3]
               - scroll_font.getbbox("Ag")[1])
-    # slides.py's default line gap (10), at the animation scale.
-    scroll_line_h = base_h + 10 * g_anim
+    # The detail's line gap (style["detail_line_gap"]), at the
+    # animation scale — the same gap the card's detail line
+    # uses, so the scroll lines pack exactly like the poster
+    # chunk. (It was hardcoded to slides' default 10; when
+    # the detail gap tightened to 6 on 2026-12-07 the scroll
+    # line stayed tall, so the window shrank a line and the
+    # viewport no longer filled the detail block.)
+    scroll_line_h = base_h + style["detail_line_gap"] * g_anim
     draw = ImageDraw.Draw(
         Image.new("RGB", (style["canvas_width"],
                           style["canvas_height"])))
@@ -2083,17 +2163,48 @@ def _scroll_info(card_measured, card_y, focus_event, detail_base,
         detail_h = len(cl["lines"]) * cl["line_h"]
     if detail_top is None or not detail_h:
         return None
-    window = max(1, int(detail_h // scroll_line_h))
-    # Cap the window at poster_max_lines (2026-12-07): the
-    # poster chunk is capped there, so the video must show
-    # the same count or the window grows at the fade. The
-    # viewport height is capped to match (window lines at the
-    # scroll font), so only that many lines are visible.
-    window = min(window, style["poster_max_lines"])
+    # The window is the line cap, not the measured block's
+    # height (2026-12-08): the chunk card is built to this
+    # many lines, so the viewport fills it by construction.
+    # Fewer scroll lines than the cap shows them all.
+    window = max(1, min(len(scroll_lines),
+                        style["poster_max_lines"]))
     vp_h = window * scroll_line_h
     return {"lines": scroll_lines, "font": scroll_font,
             "line_h": scroll_line_h, "top": detail_top,
             "window": window, "vp_h": vp_h, "desc": desc}
+
+
+def _chunk_words_for_window(lines, n, renderer, scroll_font_base,
+                            g_anim, inner_w):
+    """Word count of the first n scroll lines, trimmed so the
+    chunk plus the card's "..." wraps to at most n lines.
+
+    The card appends "..." to a truncated chunk (card_block),
+    and that extra width can spill a word to a new line, so a
+    chunk cut from n scroll lines can render as n+1 lines in
+    the card (2026-12-08: 9 lines against a window of 8 in the
+    ~200-word default case, after the detail gap went to 10).
+    Re-wrap the chunk with "..." at the scroll font and drop
+    words from the end until it fits. Returns the word count
+    (the card takes the first that many words of the desc and
+    appends "..." itself).
+    """
+    words = " ".join(lines[:n]).split()
+    if not words:
+        return 0
+    scroll_font = renderer.load_font(
+        "bold", int(max(1, scroll_font_base * g_anim)))
+    draw = ImageDraw.Draw(
+        Image.new("RGB", (renderer.canvas_size[0],
+                          renderer.canvas_size[1])))
+    while len(words) > 1:
+        text = " ".join(words[:-1] + [words[-1] + "..."])
+        if len(renderer.wrap_text(text, scroll_font, int(inner_w),
+                                  draw)) <= n:
+            break
+        words = words[:-1]
+    return len(words)
 
 
 def _card_text_layer(card_measured, card_y, focus_event, nchars,
@@ -2441,20 +2552,42 @@ def _focus_layout(config, title_size, detail_base, spine_path,
         # scale can re-wrap it to a different line count, so
         # re-cut from the current lines and rebuild until the
         # chunk word count stops changing (at most 3 passes).
+        # The cut uses _chunk_words_for_window, not a raw
+        # count of the first n scroll lines: the card appends
+        # "..." to the chunk, and that extra width can spill
+        # it past n lines. The final chunk count is returned
+        # (chunk_words) so the poster uses the same chunk the
+        # video card was built from.
+        _chunk_words_final = None
         for _ in range(3):
             _n = min(scroll_info["window"], style["poster_max_lines"])
-            _chunk_words = len(" ".join(scroll_info["lines"][:_n]).split())
+            _chunk_words = _chunk_words_for_window(
+                scroll_info["lines"], _n, m["probe"],
+                _scroll_font_base, m["g_anim"],
+                m["card_measured"]["inner_w"])
             m = _measure(_chunk_words)
+            _chunk_words_final = _chunk_words
             scroll_info = _scroll_info(m["card_measured"], m["card_y"],
                                        focus_event, _scroll_font_base, style,
                                        m["g_anim"], m["probe"])
             if scroll_info is None:
                 break
             _n2 = min(scroll_info["window"], style["poster_max_lines"])
-            _chunk_words2 = len(" ".join(scroll_info["lines"][:_n2]).split())
+            _chunk_words2 = _chunk_words_for_window(
+                scroll_info["lines"], _n2, m["probe"],
+                _scroll_font_base, m["g_anim"],
+                m["card_measured"]["inner_w"])
             if _chunk_words2 == _chunk_words:
                 break
     return {"card_measured": m["card_measured"], "card_y": m["card_y"],
+            "g_anim": m["g_anim"], "renderer": m["probe"],
+            "center_offset": m["center_offset"],
+            "spine_y": m["spine_y"], "spine_h": m["spine_h"],
+            "divider_i": m["divider_i"], "spine_i": m["spine_i"],
+            "card_i": m["card_i"], "pos": m["pos"], "measured": m["measured"],
+            "scroll_info": scroll_info,
+            "chunk_words": _chunk_words_final if scroll_info is not None else None,
+            "focus_event": focus_event, "focus_i": focus_i,
             "g_anim": m["g_anim"], "renderer": m["probe"],
             "center_offset": m["center_offset"],
             "spine_y": m["spine_y"], "spine_h": m["spine_h"],
@@ -2512,7 +2645,7 @@ def animate_focus_asset(config, title_size, detail_base,
     # starts. ---
     spine_full_path = layer_dir / "spine_anim_full.svg"
     spine_full_path.write_text(
-        focus_spine_svg(events, focus_ids[0], style))
+        focus_spine_svg(events, focus_ids[0], style, fonts=fonts))
     # The header divider (2026-12-05): the same divider block
     # the poster puts between the header and the spine, so the
     # animation's layout — and its spine/card positions — match
@@ -2573,7 +2706,7 @@ def animate_focus_asset(config, title_size, detail_base,
     label_path = _rasterise_spine_layer(
         focus_spine_svg(events, focus_ids[0], style, max_dot=-1,
                         show_gradient=False, show_track=False,
-                        show_label=True),
+                        show_label=True, fonts=fonts),
         spine_y, spine_h, layer_dir / "label.png",
         canvas_width=W, canvas_height=H)
     future_path = _rasterise_spine_layer(

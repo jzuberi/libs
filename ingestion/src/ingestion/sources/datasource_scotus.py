@@ -1536,12 +1536,21 @@ class DataSourceScotus(DataSourceBase):
         # exists for (a grant the sweep's parser missed on an
         # already-seen list). Repaired grants are ordinary grants:
         # recorded at discovery time, built like swept ones.
+        repair_terms = terms
+        if repair_terms is None:
+            # Grants from the end of the previous term (long
+            # conference, early-October orders, carryovers argued
+            # this term) live on that term's index page, not the
+            # current one — the repair must look at both, or it
+            # can never match them.
+            current = self._current_term_year()
+            repair_terms = [current, str(int(current) - 1)]
         repair_grants, repair_records, repair_report = docket_mod.repair_missing_grants(
             known_dockets=set(docket_mod.read_grants(staging_root)),
             seen_urls=seen_urls,
             fetch_index_fn=get_url_fn,
             llm_call=self.llm_call,
-            terms=terms,
+            terms=repair_terms,
         )
         if repair_records:
             self.upsert_index_records(repair_records)
@@ -1639,7 +1648,7 @@ class DataSourceScotus(DataSourceBase):
         docket = metadata["docket_number"]
         staging_root = self._staging_root()
 
-        def _download_ref(url, dest_dir):
+        def _download_ref(url, dest_dir, filename=None):
             # ds_web_byte.download_file returns a Path (or
             # raises); a failed reference download records a
             # download_error on the event instead of failing
@@ -1647,7 +1656,8 @@ class DataSourceScotus(DataSourceBase):
             # (write-once), taking no pause for them.
             try:
                 return self.ds_web_byte.download_file(
-                    url, dest_dir, sleep_range=self.download_sleep_range)
+                    url, dest_dir, filename=filename,
+                    sleep_range=self.download_sleep_range)
             except Exception:
                 return None
 
@@ -1679,6 +1689,8 @@ class DataSourceScotus(DataSourceBase):
             "n_new_events": result.get("n_new_events", 0),
             "new_events": result.get("new_events", []),
             "n_downloaded": len(result.get("downloaded", [])),
+            "n_documents_downloaded": len(
+                result.get("documents_downloaded", [])),
             "n_skipped": len(result.get("skipped", [])),
             "synced": sync,
             # The miss report: rows the rules still miss. A refresh

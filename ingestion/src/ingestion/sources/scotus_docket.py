@@ -626,8 +626,29 @@ def _choose_reference(links):
 
 
 # ---------------------------------------------------------------------------
-# Downloads (reference PDFs only; amicus and other briefs stay links)
+# Downloads: reference PDFs, plus the filing PDFs for brief-family
+# events (their Main Document is the reference; the other links on
+# the row are `documents`). Filings land under an event-prefixed
+# name so two filings in one case can share a basename.
 # ---------------------------------------------------------------------------
+
+# Events whose filings are downloaded: the brief family. The cert
+# and opinion PDFs are already covered — they ARE the reference
+# for cert_granted / opinion_issued — so they are not listed here.
+DOCUMENT_EVENTS = frozenset({
+    "amicus_brief", "response_filed",
+    "merits_brief_petitioner", "merits_brief_respondent",
+    "merits_brief_reply", "reply_filed", "brief_filed",
+    "sur_reply_filed",
+})
+
+
+def filing_raw_path(raw_dir, event_id, url):
+    """The raw path for one filing: <raw_dir>/<event_id>_<basename>.
+    Derived from (event_id, url) — never stored — so the reader
+    computes the same path the downloader wrote."""
+    return Path(raw_dir) / f"{event_id}_{_filename_from_url(url)}"
+
 
 def _filename_from_url(url):
     name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rstrip("/"))
@@ -635,13 +656,14 @@ def _filename_from_url(url):
     return name or "reference.pdf"
 
 
-def _download(url, dest_dir, timeout=60):
+def _download(url, dest_dir, timeout=60, filename=None):
     """Download `url` into `dest_dir` (original filename, skip if
-    present). Returns the Path, or None on failure (caller records it).
+    present). `filename` overrides the derived name. Returns the
+    Path, or None on failure (caller records it).
     """
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = dest_dir / _filename_from_url(url)
+    dest_path = dest_dir / (filename or _filename_from_url(url))
     if dest_path.exists():
         return dest_path
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -859,10 +881,11 @@ def build_docket_case(docket_number, grant=None, staging_root=None, html=None,
     (write-once). The adapter only writes on success, so a failed
     refresh leaves the old case.json untouched.
 
-    `download_fn` is callable(url, dest_dir) -> Path|None (None on
-    failure, which records a download_error on the event instead of
-    failing the build). The default is the urllib downloader below;
-    the datasource passes a wrapper around ds_web_byte.download_file.
+    `download_fn` is callable(url, dest_dir, filename=None) ->
+    Path|None (None on failure, which records a download_error on
+    the event instead of failing the build). The default is the
+    urllib downloader below; the datasource passes a wrapper around
+    ds_web_byte.download_file.
 
     `llm_call` is the datasource's LLM call (None = the fallback is
     off, today's behavior). When given, rows the rules still miss
@@ -994,6 +1017,43 @@ def build_docket_case(docket_number, grant=None, staging_root=None, html=None,
             ev["reference_path"] = str(Path(got).relative_to(staging_root))
             downloaded.append(str(got))
 
+    # Filings: for each brief-family event, the filing itself (its
+    # reference — the Main Document link) plus the other links on
+    # the row, each under an event-prefixed name in the same raw
+    # folder. The path is derived from (event_id, url), never
+    # stored: the reader computes it with filing_raw_path, and a
+    # file's existence on disk is the download record. A failed
+    # download records a document_error on the event and never
+    # stops the build.
+    documents_downloaded = []
+    if download:
+        seen_filing_names = set()
+        for ev in events:
+            if ev["event"] not in DOCUMENT_EVENTS:
+                continue
+            filing_urls = ([ev["reference_url"]]
+                           if ev.get("reference_url") else []) \
+                + (ev.get("documents") or [])
+            for url in filing_urls:
+                dest = filing_raw_path(raw_dir, ev["event_id"], url)
+                if (ev["event_id"], dest.name) in seen_filing_names:
+                    # Same event, same basename twice: a different
+                    # filing sharing a filename. Record it loud
+                    # instead of silently dropping the second one.
+                    ev.setdefault("document_errors", []).append(
+                        f"duplicate filename for {url}")
+                    continue
+                seen_filing_names.add((ev["event_id"], dest.name))
+                got = download_fn(url, raw_dir, filename=dest.name)
+                if got is None:
+                    ev.setdefault("document_errors", []).append(
+                        f"failed to download {url}")
+                    continue
+                if url == ev.get("reference_url"):
+                    ev["reference_path"] = str(
+                        Path(got).relative_to(staging_root))
+                documents_downloaded.append(str(got))
+
     case_json_path.write_text(json.dumps(case, indent=2), encoding="utf-8")
 
     new_events = [
@@ -1012,6 +1072,7 @@ def build_docket_case(docket_number, grant=None, staging_root=None, html=None,
         "events": events,
         "skipped": skipped,
         "downloaded": downloaded,
+        "documents_downloaded": documents_downloaded,
         "n_rows": len(rows),
         "is_build": is_build,
         "case_built": docket_case_is_built(case_json_path),
@@ -1036,6 +1097,7 @@ def build_docket_case(docket_number, grant=None, staging_root=None, html=None,
                   f"needs_rule: {len(needs_rule)} "
                   f"llm_typed: {len(llm_typed)}")
         print(f"  downloaded: {len(downloaded)}")
+        print(f"  documents downloaded: {len(documents_downloaded)}")
         print(f"  case.json: {case_json_path}")
     return result
 
@@ -2024,6 +2086,7 @@ def repair_missing_grants(known_dockets, seen_urls=None, index_url=None,
         by_date.setdefault(entry["date"], []).append(entry)
     grants, records = [], []
     collected = set(known_dockets)
+    missing_set = set(missing)
     parsed_indexes = {}
     for docket in missing:
         entry = live[docket]
@@ -2061,6 +2124,13 @@ def repair_missing_grants(known_dockets, seen_urls=None, index_url=None,
                     records.append(list_index_record(lst, new_here))
             for g in index.get("grants", []):
                 gd = g["docket_number"]
+                if gd not in missing_set:
+                    # A sibling grant in the same document: it is
+                    # not on the Granted list (an earlier term's
+                    # case, decided before this term). The repair
+                    # only repairs dockets the list says are
+                    # missing — it does not sweep up the document.
+                    continue
                 if gd in collected:
                     continue
                 collected.add(gd)
@@ -3004,10 +3074,10 @@ def self_check():
         "orders_date": "2025-01-17",
     }
 
-    def _fake_download(url, dest_dir):
+    def _fake_download(url, dest_dir, filename=None):
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = dest_dir / _filename_from_url(url)
+        dest_path = dest_dir / (filename or _filename_from_url(url))
         if dest_path.exists():
             return dest_path
         dest_path.write_bytes(b"%PDF-1.4 fake\n")
@@ -3046,6 +3116,17 @@ def self_check():
         assert cert["reference_path"] == "24-297/docket/raw/011725zr_6537.pdf", cert
         assert (staging / "24-297" / "docket" / "raw" / "011725zr_6537.pdf").exists()
         assert r1["n_new_events"] == 0 and r1["new_events"] == []
+        # Filings: the amicus brief's Main Document and its Proof
+        # of Service download under event-prefixed names.
+        aaf = next(e for e in r1["events"]
+                   if e["event"] == "amicus_brief" and e["date"] == "2024-10-04")
+        assert aaf["reference_path"] == \
+            f"24-297/docket/raw/{aaf['event_id']}_20241004112014094_AAF Amicus Brief.pdf", aaf
+        assert (staging / "24-297" / "docket" / "raw" /
+                f"{aaf['event_id']}_20241004112014094_AAF Amicus Brief.pdf").exists()
+        assert (staging / "24-297" / "docket" / "raw" /
+                f"{aaf['event_id']}_20241004112049277_AAF Proof.pdf").exists()
+        assert len(r1["documents_downloaded"]) == 4, r1
 
         # Refresh: the new filing is exactly one new event.
         r2 = build_docket_case("24-297", grant=grant, staging_root=staging,
@@ -3055,6 +3136,60 @@ def self_check():
         assert r2["n_new_events"] == 1, r2
         assert r2["new_events"][0]["event"] == "merits_brief_respondent", r2
         assert docket_case_state(staging, "24-297") == "open"
+        # The new brief's filing downloads under its own prefixed
+        # name, and the refresh still lists the earlier filings
+        # (skip-if-exists) in documents_downloaded.
+        brief = next(e for e in r2["events"]
+                     if e["event"] == "merits_brief_respondent")
+        assert brief["reference_path"] == \
+            f"24-297/docket/raw/{brief['event_id']}_20250402120000000_Resp_Brief.pdf", brief
+        assert (staging / "24-297" / "docket" / "raw" /
+                f"{brief['event_id']}_20250402120000000_Resp_Brief.pdf").exists()
+        assert str(staging / "24-297" / "docket" / "raw" /
+                   f"{brief['event_id']}_20250402120000000_Resp_Brief.pdf") \
+            in r2["documents_downloaded"], r2
+        assert len(r2["documents_downloaded"]) == 5, r2
+
+        # Filings, per-item isolation: one row whose Main Document
+        # and Appendix share a basename, plus a link whose
+        # download fails. The Main Document still downloads, the
+        # duplicate and the failure are both recorded on the event,
+        # and the build succeeds.
+        _dup_row = (
+            '<tr><td>Mar 10 2025</td><td>Amicus brief of Example Institute submitted.\n'
+            '<a href="https://www.supremecourt.gov/DocketPDF/24/24-297/350000/Amicus.pdf">Main Document</a>\n'
+            '<a href="https://www.supremecourt.gov/DocketPDF/24/24-297/350001/Amicus.pdf">Appendix</a>\n'
+            '<a href="https://www.supremecourt.gov/DocketPDF/24/24-297/350002/FAIL_Brief.pdf">Supplement</a>\n'
+            '</td></tr>\n'
+        )
+
+        def _flaky_download(url, dest_dir, filename=None):
+            if "FAIL" in url:
+                return None
+            return _fake_download(url, dest_dir, filename=filename)
+
+        html_dup = html_open.replace("<tr><td>Jun 27 2025</td>",
+                                     _dup_row + "<tr><td>Jun 27 2025</td>")
+        assert _dup_row in html_dup, "dup row insert failed"
+        with tempfile.TemporaryDirectory() as tmp2:
+            staging2 = Path(tmp2) / "staging"
+            r_dup = build_docket_case("24-297", grant=grant, staging_root=staging2,
+                                      html=html_dup, download_fn=_flaky_download,
+                                      verbose=False)
+            dup_ev = next(e for e in r_dup["events"]
+                          if "Example Institute" in e["title"])
+            assert dup_ev["event"] == "amicus_brief", dup_ev
+            assert dup_ev["reference_path"] == \
+                f"24-297/docket/raw/{dup_ev['event_id']}_Amicus.pdf", dup_ev
+            assert (staging2 / "24-297" / "docket" / "raw" /
+                    f"{dup_ev['event_id']}_Amicus.pdf").exists()
+            assert str(staging2 / "24-297" / "docket" / "raw" /
+                       f"{dup_ev['event_id']}_Amicus.pdf") \
+                in r_dup["documents_downloaded"], r_dup
+            assert any("duplicate filename" in e
+                       for e in dup_ev.get("document_errors", [])), dup_ev
+            assert any("FAIL_Brief.pdf" in e
+                       for e in dup_ev.get("document_errors", [])), dup_ev
 
         # Failed refresh: the fetch raises, the old file survives.
         def _failing_fetch(url):
